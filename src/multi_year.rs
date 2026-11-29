@@ -94,9 +94,18 @@ pub struct PersonalYearOutcome {
     /// an explicit `deducted_contributions` value).
     #[serde(default)]
     pub auto_deducted_contributions: Money,
+    /// Electronic-invoice virtual stamp duty (*Imposta di bollo*) actually paid via F24 during calendar `year`
+    /// (`Q1`..`Q3` of `year` plus, when `year - 1` is consecutive, `Q4`/annual carried from `year - 1`).
+    #[serde(default)]
+    pub stamp_duty_paid_in_year: Money,
+    /// Portion of `stamp_duty_paid_in_year` automatically deducted from taxable business/professional income
+    /// (`100%` in *Regime Ordinario* or `> 100,000 €` disqualified *Forfettario* per *Art. 54, c. 1 & Art. 99, c. 1 TUIR*;
+    /// **`0.00 €` in active *Regime Forfettario*** per *Art. 1, c. 64, L. 190/2014* & *Risposta AdE n. 428/2022*).
+    #[serde(default)]
+    pub auto_deducted_stamp_duty: Money,
     /// Personal income, investment, and social-security report.
     pub tax_report: TaxReport,
-    /// Periodic & annual VAT report (`VatPeriodicity::Exempt` when not applicable).
+    /// Periodic & annual VAT + virtual stamp-duty report (`VatPeriodicity::Exempt` when not applicable).
     pub vat_report: VatAnnualReport,
     /// Complete chronological *Modello F24* payment schedule for `year`.
     pub f24_schedule: F24Schedule,
@@ -133,9 +142,13 @@ pub struct CorporateYearEntry {
 pub struct CorporateYearOutcome {
     /// Calendar tax year.
     pub year: i32,
+    /// Electronic-invoice virtual stamp duty (*Imposta di bollo*) paid in cash during calendar `year`
+    /// and deducted under *Art. 99, c. 1 TUIR*.
+    #[serde(default)]
+    pub stamp_duty_paid_in_year: Money,
     /// Corporate *IRES*, *IRAP*, director, and shareholder report.
     pub corporate_report: CorporateReport,
-    /// Periodic & annual VAT report.
+    /// Periodic & annual VAT + virtual stamp-duty report.
     pub vat_report: VatAnnualReport,
     /// Complete chronological *Modello F24* payment schedule for `year`.
     pub f24_schedule: F24Schedule,
@@ -429,6 +442,7 @@ impl TaxProfile {
         let mut prior_ss_state = PriorCashSocialSecurityState::default();
         let mut auto_vat_credit = Money::ZERO;
         let mut auto_vat_hist_base = Money::ZERO;
+        let mut prev_stamp_duty_carried = Money::ZERO;
 
         for entry in selected {
             let constants = YearConstants::for_year(entry.year)?;
@@ -449,6 +463,7 @@ impl TaxProfile {
                     prior_ss_state = PriorCashSocialSecurityState::default();
                     auto_vat_credit = Money::ZERO;
                     auto_vat_hist_base = Money::ZERO;
+                    prev_stamp_duty_carried = Money::ZERO;
                     false
                 }
             };
@@ -479,10 +494,35 @@ impl TaxProfile {
                 })
                 .max_amount(Money::ZERO);
 
+            let stamp_duty_paid_in_year = (if is_consecutive {
+                prev_stamp_duty_carried
+            } else {
+                Money::ZERO
+            }) + vat_report.stamp_duty_paid_in_year;
+
             let mut year_input = entry.input.clone();
             year_input.revenue = year_input.revenue + inv_agg.net_revenue;
-            year_input.deductions =
-                (year_input.deductions + inv_agg.deductible_operating_costs).max_amount(Money::ZERO);
+            let is_ordinary_business_regime = match self.regime {
+                TaxRegime::Ordinary => true,
+                TaxRegime::FlatRate(_) => constants
+                    .flat_rate
+                    .immediate_exit_cap
+                    .is_some_and(|cap| year_input.revenue > cap),
+                TaxRegime::InvestmentOnly => false,
+            };
+            // Art. 1 c. 64 L. 190/2014 & Risposta AdE n. 428/2022: analytical business costs & virtual
+            // stamp duty are NOT deductible in active Regime Forfettario (even against concurrent Quadro RC
+            // employment income); in Regime Ordinario / disqualified >100k Forfettario, both passive business
+            // costs and F24 cash stamp duty are deductible under Art. 54 c. 1 & Art. 99 c. 1 TUIR!
+            let auto_deducted_stamp_duty = if is_ordinary_business_regime {
+                year_input.deductions = (year_input.deductions
+                    + inv_agg.deductible_operating_costs
+                    + stamp_duty_paid_in_year)
+                    .max_amount(Money::ZERO);
+                stamp_duty_paid_in_year
+            } else {
+                Money::ZERO
+            };
             year_input.tax_credits.extend(inv_agg.personal_tax_credits);
 
             // Auto-populate cash-principle `deducted_contributions` (Art. 10 c. 1 lett. e TUIR /
@@ -542,11 +582,14 @@ impl TaxProfile {
             );
             auto_vat_credit = vat_report.ending_vat_credit;
             auto_vat_hist_base = vat_report.next_year_historical_advance_base;
+            prev_stamp_duty_carried = vat_report.stamp_duty_carried_to_next_year;
             prev_year_opt = Some(entry.year);
 
             outcomes.push(PersonalYearOutcome {
                 year: entry.year,
                 auto_deducted_contributions,
+                stamp_duty_paid_in_year,
+                auto_deducted_stamp_duty,
                 tax_report,
                 vat_report,
                 f24_schedule,
@@ -596,6 +639,7 @@ impl CorporateProfile {
         let mut prev_irap_balance_due = Money::ZERO;
         let mut auto_vat_credit = Money::ZERO;
         let mut auto_vat_hist_base = Money::ZERO;
+        let mut prev_stamp_duty_carried = Money::ZERO;
 
         for entry in selected {
             let constants = YearConstants::for_year(entry.year)?;
@@ -617,6 +661,7 @@ impl CorporateProfile {
                     prev_irap_balance_due = Money::ZERO;
                     auto_vat_credit = Money::ZERO;
                     auto_vat_hist_base = Money::ZERO;
+                    prev_stamp_duty_carried = Money::ZERO;
                     false
                 }
             };
@@ -643,10 +688,18 @@ impl CorporateProfile {
                 },
             )?;
 
+            // Art. 99, c. 1 TUIR: virtual stamp duty on e-invoices is 100% deductible in the fiscal year paid!
+            let stamp_duty_paid_in_year = (if is_consecutive {
+                prev_stamp_duty_carried
+            } else {
+                Money::ZERO
+            }) + vat_report.stamp_duty_paid_in_year;
+
             let mut corp_input = entry.input.clone();
             corp_input.revenue = corp_input.revenue + inv_agg.net_revenue;
             corp_input.deductible_operating_costs = (corp_input.deductible_operating_costs
-                + inv_agg.deductible_operating_costs)
+                + inv_agg.deductible_operating_costs
+                + stamp_duty_paid_in_year)
                 .max_amount(Money::ZERO);
             corp_input
                 .partially_deductible_costs
@@ -706,10 +759,12 @@ impl CorporateProfile {
             prev_irap_balance_due = corporate_report.irap_payment_schedule.balance_due;
             auto_vat_credit = vat_report.ending_vat_credit;
             auto_vat_hist_base = vat_report.next_year_historical_advance_base;
+            prev_stamp_duty_carried = vat_report.stamp_duty_carried_to_next_year;
             prev_year_opt = Some(entry.year);
 
             outcomes.push(CorporateYearOutcome {
                 year: entry.year,
+                stamp_duty_paid_in_year,
                 corporate_report,
                 vat_report,
                 f24_schedule,
