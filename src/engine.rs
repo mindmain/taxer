@@ -545,8 +545,13 @@ pub struct YearInput {
     pub revenue: Money,
     /// Additional *IRPEF*-taxable income (used in `Ordinary`).
     pub additional_income: Money,
-    /// Mandatory social-security contributions paid during the year and deductible from taxable base.
+    /// Mandatory social-security contributions paid in cash during the year and deductible from taxable base
+    /// (*Art. 10, c. 1, lett. e TUIR* & *Art. 1, c. 64, L. 190/2014*).
     pub deducted_contributions: Money,
+    /// Optional explicit override for deductible social-security contributions paid in cash
+    /// (e.g. `Some(Money::ZERO)` to disable automatic cash-principle deduction in [`TaxProfile::calculate_multi_year`]).
+    #[serde(default)]
+    pub deducted_contributions_override: Option<Money>,
     /// Voluntary supplementary pension contributions paid during the year (automatically capped at
     /// `5,164.57 €` in 2025 / `5,300.00 €` in 2026 under `Ordinary` *IRPEF*).
     pub complementary_pension_contributions: Money,
@@ -589,6 +594,15 @@ impl YearInput {
     pub const fn with_advances_paid(mut self, amount: Money) -> Self {
         self.advances_paid = amount;
         self.advances_paid_override = Some(amount);
+        self
+    }
+
+    /// Explicitly sets the mandatory social-security contributions paid in cash during the year
+    /// (including `Money::ZERO` to override automatic cash-principle deduction in multi-year runs).
+    #[must_use]
+    pub const fn with_deducted_contributions(mut self, amount: Money) -> Self {
+        self.deducted_contributions = amount;
+        self.deducted_contributions_override = Some(amount);
         self
     }
 }
@@ -721,6 +735,9 @@ pub struct PaymentSchedule {
 pub struct TaxReport {
     /// Computed calendar tax year.
     pub year: i32,
+    /// `true` when computed using provisional `+1` forecast constants (`year > LATEST_FINALIZED_YEAR`, e.g. `2027`).
+    #[serde(default)]
+    pub is_provisional_forecast: bool,
     /// Gross turnover/income passed in [`YearInput::revenue`].
     pub gross_revenue: Money,
     /// Primary net taxable income base (flat-rate base or *IRPEF* base).
@@ -805,6 +822,10 @@ pub(crate) fn compute_report(
     let investment_tax =
         investments.rt_tax + investments.crypto_tax + investments.rm_tax + investments.ivafe_tax;
 
+    let effective_deducted_contributions = input
+        .deducted_contributions_override
+        .unwrap_or(input.deducted_contributions)
+        .max_amount(Money::ZERO);
     let capped_pension_deduction = input
         .complementary_pension_contributions
         .max_amount(Money::ZERO)
@@ -841,7 +862,7 @@ pub(crate) fn compute_report(
                     collected_revenue: input.revenue,
                     profitability_coefficient: settings.sector.profitability_coefficient(),
                     gross_profitability_base: Money::ZERO,
-                    deducted_contributions: input.deducted_contributions,
+                    deducted_contributions: effective_deducted_contributions,
                     taxable_base: Money::ZERO,
                     applied_rate: Rate::ZERO,
                     startup_applied: false,
@@ -852,7 +873,7 @@ pub(crate) fn compute_report(
                     rl_irpef_tax: Money::ZERO,
                 };
                 let total_deductions =
-                    input.deducted_contributions + input.deductions + capped_pension_deduction;
+                    effective_deducted_contributions + input.deductions + capped_pension_deduction;
                 let overall_inc = (input.revenue
                     + input.additional_income
                     + investments.rl_taxable_income)
@@ -912,7 +933,8 @@ pub(crate) fn compute_report(
                     .max_amount(Money::ZERO)
                     .mul_rate(coeff)
                     .round_cents();
-                let net_fr_base = gross_fr_base.saturating_sub_zero(input.deducted_contributions);
+                let net_fr_base =
+                    gross_fr_base.saturating_sub_zero(effective_deducted_contributions);
                 let rn_gross_inc =
                     (input.additional_income + investments.rl_taxable_income).max_amount(Money::ZERO);
                 let (rn_irpef_opt, art165_credit) = if rn_gross_inc.is_positive() {
@@ -958,7 +980,7 @@ pub(crate) fn compute_report(
                     &constants.flat_rate,
                     &settings,
                     input.revenue,
-                    input.deducted_contributions,
+                    effective_deducted_contributions,
                     exceeds_emp_cap,
                     rn_tax,
                 );
@@ -979,7 +1001,7 @@ pub(crate) fn compute_report(
         }
         TaxRegime::Ordinary => {
             let total_deductions =
-                input.deducted_contributions + input.deductions + capped_pension_deduction;
+                effective_deducted_contributions + input.deductions + capped_pension_deduction;
             let overall_inc = (input.revenue
                 + input.additional_income
                 + investments.rl_taxable_income)
@@ -1178,6 +1200,7 @@ pub(crate) fn compute_report(
 
     Ok(TaxReport {
         year: constants.year,
+        is_provisional_forecast: constants.is_provisional_forecast,
         gross_revenue: input.revenue,
         taxable_income,
         flat_rate: flat_rate_detail,

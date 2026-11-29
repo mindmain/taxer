@@ -23,8 +23,13 @@ use crate::money::{Money, Rate};
 
 /// Earliest calendar tax year with built-in statutory constants (`2016`).
 pub const MIN_SUPPORTED_YEAR: i32 = 2016;
-/// Latest calendar tax year with built-in statutory constants (`2026`).
-pub const MAX_SUPPORTED_YEAR: i32 = 2026;
+/// Latest calendar tax year with finalized annual statutory & *INPS* circular constants (`2026`).
+pub const LATEST_FINALIZED_YEAR: i32 = 2026;
+/// Maximum forward forecast horizon beyond [`LATEST_FINALIZED_YEAR`] (`+1` year = `2027`;
+/// `2028+` returns [`TaxError::UnsupportedYear`] because `2027` has not yet concluded).
+pub const MAX_FORECAST_YEARS_AHEAD: i32 = 1;
+/// Latest calendar tax year accepted by [`YearConstants::for_year`] (`2027` = `LATEST_FINALIZED_YEAR + 1`).
+pub const MAX_SUPPORTED_YEAR: i32 = LATEST_FINALIZED_YEAR + MAX_FORECAST_YEARS_AHEAD;
 
 /// Single progressive *IRPEF* bracket (`upper_bound == None` denotes the top unbounded bracket).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,11 +483,14 @@ pub struct VatConstants {
     pub quarterly_goods_turnover_cap: Money,
 }
 
-/// Complete compile-time statutory constant bundle for a single Italian tax year (`2016..=2026`).
+/// Complete compile-time statutory constant bundle for a single Italian tax year (`2016..=2027`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YearConstants {
-    /// Calendar tax year (`2016..=2026`).
+    /// Calendar tax year (`2016..=2027`).
     pub year: i32,
+    /// `true` when `year > LATEST_FINALIZED_YEAR` (e.g. `2027` `+1` forecast year combining already-enacted
+    /// multi-year provisions with `2026` *legislazione vigente* pre-ISTAT social-security thresholds).
+    pub is_provisional_forecast: bool,
     /// Progressive *IRPEF* brackets.
     pub irpef_brackets: &'static [IrpefBracket],
     /// *IRPEF* tax credit traceability and high-income phase-out rules.
@@ -502,11 +510,13 @@ pub struct YearConstants {
 }
 
 impl YearConstants {
-    /// Returns the built-in statutory constants for any calendar tax year in **`2016..=2026`**.
+    /// Returns the built-in statutory constants for any calendar tax year in **`2016..=2027`**
+    /// (`2016..=2026` finalized + `2027` `+1` *legislazione vigente* forecast).
     ///
     /// # Errors
     ///
-    /// Returns [`TaxError::UnsupportedYear`] if `year` is outside `2016..=2026`.
+    /// Returns [`TaxError::UnsupportedYear`] if `year < 2016` or `year > 2027` (e.g. `2028+`,
+    /// since `2027` has not yet concluded).
     pub const fn for_year(year: i32) -> Result<Self> {
         match year {
             2016 => Ok(CONSTANTS_2016),
@@ -520,8 +530,30 @@ impl YearConstants {
             2024 => Ok(CONSTANTS_2024),
             2025 => Ok(CONSTANTS_2025),
             2026 => Ok(CONSTANTS_2026),
+            2027 => Ok(CONSTANTS_2027),
             _ => Err(TaxError::UnsupportedYear { year }),
         }
+    }
+
+    /// Resolves constants for `year` in `2016..=2027`, or projects [`CONSTANTS_2027`] forward with
+    /// `is_provisional_forecast = true` when `year > MAX_SUPPORTED_YEAR` (useful for `year + 1`
+    /// F24 advance calculations or explicit custom multi-year projections).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaxError::UnsupportedYear`] only if `year < MIN_SUPPORTED_YEAR` (`< 2016`).
+    pub const fn for_year_or_latest(year: i32) -> Result<Self> {
+        if year < MIN_SUPPORTED_YEAR {
+            return Err(TaxError::UnsupportedYear { year });
+        }
+        if year > MAX_SUPPORTED_YEAR {
+            return Ok(Self {
+                year,
+                is_provisional_forecast: true,
+                ..CONSTANTS_2027
+            });
+        }
+        Self::for_year(year)
     }
 }
 
@@ -963,6 +995,10 @@ pub const CASSA_FORENSE_2025: ProfessionalFundConstants =
 /// *Cassa Forense* 2026 (`17%` subjective up to `131,800 €` + `3%` solidarity above cap, `2,790 €` min subj, `355 €` min integ).
 pub const CASSA_FORENSE_2026: ProfessionalFundConstants =
     prof_cassa(1_700, 4, 2_790, 355, Some(131_800), 300);
+/// *Cassa Forense* 2027 (`18%` a-regime subjective rate per *Art. 26 Reg. Unico Previdenza Forense* + `3%` solidarity above cap;
+/// pre-ISTAT `131,800 €` cap & `2,790 €` min subj carried provisionally from 2026).
+pub const CASSA_FORENSE_2027: ProfessionalFundConstants =
+    prof_cassa(1_800, 4, 2_790, 355, Some(131_800), 300);
 /// *Inarcassa* 2025 (`14.5%` subjective up to `145,550 €`, `0%` above cap per *Art. 4 Reg. Gen.*, `4%` integrative).
 pub const INARCASSA_2025: ProfessionalFundConstants =
     prof_cassa(1_450, 4, 2_750, 835, Some(145_550), 0);
@@ -1128,6 +1164,13 @@ pub const SOCIAL_SECURITY_2026: SocialSecurityConstants = build_social_security(
     ENPAB_2025,
 );
 
+/// Provisional social-security constants for forecast tax year **2027**
+/// (incorporates enacted *Cassa Forense* `18%` rate per *Art. 26 Reg. Unico*; pre-ISTAT *INPS* caps from 2026).
+pub const SOCIAL_SECURITY_2027: SocialSecurityConstants = SocialSecurityConstants {
+    cassa_forense: CASSA_FORENSE_2027,
+    ..SOCIAL_SECURITY_2026
+};
+
 // =============================================================================
 // Corporate, IRAP, Shell-Company & TUIR Cost Constants (2016..=2026)
 // =============================================================================
@@ -1163,6 +1206,12 @@ pub const IRES_CONSTANTS_2026: IresConstants = IresConstants {
     premiale_rate: None,
     bank_interest_deductible_share: Rate::from_percent(96),
     ..IRES_CONSTANTS_2025
+};
+
+/// Corporate *IRES* constants for **2027** (`97%` bank & financial intermediary passive-interest deductibility per *L. 199/2025 art. 1 cc. 133–134*).
+pub const IRES_CONSTANTS_2027: IresConstants = IresConstants {
+    bank_interest_deductible_share: Rate::from_percent(97),
+    ..IRES_CONSTANTS_2026
 };
 
 const IRES_CONSTANTS_2022_2024: IresConstants = IresConstants {
@@ -1254,6 +1303,13 @@ pub const IRAP_CONSTANTS_2026: IrapConstants = IrapConstants {
     insurance_rate: Rate::from_bps(790),
     bank_interest_expense_deductible_share: Rate::from_percent(96),
     ..IRAP_CONSTANTS_2025
+};
+
+/// *IRAP* constants for **2027** (`6.65%` banks & `7.90%` insurance active across `2026–2028` per *L. 199/2025 art. 1 cc. 74–75*;
+/// `97%` bank passive-interest deductibility per *L. 199/2025 art. 1 cc. 135–136*).
+pub const IRAP_CONSTANTS_2027: IrapConstants = IrapConstants {
+    bank_interest_expense_deductible_share: Rate::from_percent(97),
+    ..IRAP_CONSTANTS_2026
 };
 
 /// Pre-reform shell-company (*Società di Comodo*) full coefficients active in **`2016..=2023`**.
@@ -1373,13 +1429,21 @@ pub const CORPORATE_CONSTANTS_2026: CorporateConstants = CorporateConstants {
     cost_deductibility: COST_DEDUCTIBILITY_CONSTANTS,
 };
 
+/// Corporate & partnership constants for **2027** (*L. 199/2025* multi-year rules + 2026 pre-ISTAT director cap).
+pub const CORPORATE_CONSTANTS_2027: CorporateConstants = CorporateConstants {
+    ires: IRES_CONSTANTS_2027,
+    irap: IRAP_CONSTANTS_2027,
+    ..CORPORATE_CONSTANTS_2026
+};
+
 // =============================================================================
-// Full 11-Year Statutory Constant Bundles (2016..=2026)
+// Full 12-Year Statutory & +1 Forecast Constant Bundles (2016..=2027)
 // =============================================================================
 
 /// Complete statutory constants for tax year **2016**.
 pub const CONSTANTS_2016: YearConstants = YearConstants {
     year: 2016,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2016_2021,
     irpef_credits: CREDITS_2016_2019,
     flat_rate: FLAT_RATE_2016_2018,
@@ -1399,6 +1463,7 @@ pub const CONSTANTS_2016: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2017**.
 pub const CONSTANTS_2017: YearConstants = YearConstants {
     year: 2017,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2016_2021,
     irpef_credits: CREDITS_2016_2019,
     flat_rate: FLAT_RATE_2016_2018,
@@ -1418,6 +1483,7 @@ pub const CONSTANTS_2017: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2018**.
 pub const CONSTANTS_2018: YearConstants = YearConstants {
     year: 2018,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2016_2021,
     irpef_credits: CREDITS_2016_2019,
     flat_rate: FLAT_RATE_2016_2018,
@@ -1437,6 +1503,7 @@ pub const CONSTANTS_2018: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2019**.
 pub const CONSTANTS_2019: YearConstants = YearConstants {
     year: 2019,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2016_2021,
     irpef_credits: CREDITS_2016_2019,
     flat_rate: FLAT_RATE_2019,
@@ -1456,6 +1523,7 @@ pub const CONSTANTS_2019: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2020**.
 pub const CONSTANTS_2020: YearConstants = YearConstants {
     year: 2020,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2016_2021,
     irpef_credits: CREDITS_2020_2023_AND_2025,
     flat_rate: FLAT_RATE_2020_2022,
@@ -1475,6 +1543,7 @@ pub const CONSTANTS_2020: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2021**.
 pub const CONSTANTS_2021: YearConstants = YearConstants {
     year: 2021,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2016_2021,
     irpef_credits: CREDITS_2020_2023_AND_2025,
     flat_rate: FLAT_RATE_2020_2022,
@@ -1494,6 +1563,7 @@ pub const CONSTANTS_2021: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2022**.
 pub const CONSTANTS_2022: YearConstants = YearConstants {
     year: 2022,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2022_2023,
     irpef_credits: CREDITS_2020_2023_AND_2025,
     flat_rate: FLAT_RATE_2020_2022,
@@ -1513,6 +1583,7 @@ pub const CONSTANTS_2022: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2023**.
 pub const CONSTANTS_2023: YearConstants = YearConstants {
     year: 2023,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2022_2023,
     irpef_credits: CREDITS_2020_2023_AND_2025,
     flat_rate: FLAT_RATE_2023_2024,
@@ -1532,6 +1603,7 @@ pub const CONSTANTS_2023: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2024**.
 pub const CONSTANTS_2024: YearConstants = YearConstants {
     year: 2024,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2025,
     irpef_credits: CREDITS_2024,
     flat_rate: FLAT_RATE_2023_2024,
@@ -1551,6 +1623,7 @@ pub const CONSTANTS_2024: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2025**.
 pub const CONSTANTS_2025: YearConstants = YearConstants {
     year: 2025,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2025,
     irpef_credits: CREDITS_2020_2023_AND_2025,
     flat_rate: FLAT_RATE_CONSTANTS,
@@ -1564,6 +1637,7 @@ pub const CONSTANTS_2025: YearConstants = YearConstants {
 /// Complete statutory constants for tax year **2026**.
 pub const CONSTANTS_2026: YearConstants = YearConstants {
     year: 2026,
+    is_provisional_forecast: false,
     irpef_brackets: IRPEF_BRACKETS_2026,
     irpef_credits: CREDITS_2026,
     flat_rate: FLAT_RATE_CONSTANTS,
@@ -1571,5 +1645,24 @@ pub const CONSTANTS_2026: YearConstants = YearConstants {
     investments: INVESTMENT_CONSTANTS_2026,
     advances: ADVANCE_CONSTANTS,
     corporate: CORPORATE_CONSTANTS_2026,
+    vat: VAT_CONSTANTS_2024_2026,
+};
+
+/// Complete `+1` *legislazione vigente* forecast constants for tax year **2027** (`is_provisional_forecast: true`):
+/// - Enacted 2027 *Cassa Forense* `18.00%` subjective rate (*Art. 26 Reg. Unico Previdenza Forense*),
+/// - Enacted 2027 `97.00%` bank & financial intermediary passive-interest deductibility for *IRES* and *IRAP*
+///   (*L. 199/2025 art. 1, cc. 133–136*),
+/// - Enacted 2026–2028 `6.65%` bank & `7.90%` insurance *IRAP* rates (*L. 199/2025 art. 1, cc. 74–75*),
+/// - Provisional 2026 *legislazione vigente* *IRPEF*, *Forfettario*, *IVA*, and pre-ISTAT *INPS* caps.
+pub const CONSTANTS_2027: YearConstants = YearConstants {
+    year: 2027,
+    is_provisional_forecast: true,
+    irpef_brackets: IRPEF_BRACKETS_2026,
+    irpef_credits: CREDITS_2026,
+    flat_rate: FLAT_RATE_CONSTANTS,
+    social_security: SOCIAL_SECURITY_2027,
+    investments: INVESTMENT_CONSTANTS_2026,
+    advances: ADVANCE_CONSTANTS,
+    corporate: CORPORATE_CONSTANTS_2027,
     vat: VAT_CONSTANTS_2024_2026,
 };

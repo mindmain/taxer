@@ -1309,6 +1309,9 @@ pub struct ShareholderBreakdown {
 pub struct CorporateReport {
     /// Computed calendar tax year.
     pub year: i32,
+    /// `true` when computed using provisional `+1` forecast constants (`year > LATEST_FINALIZED_YEAR`, e.g. `2027`).
+    #[serde(default)]
+    pub is_provisional_forecast: bool,
     /// Entity kind.
     pub entity_kind: CorporateEntityKind,
     /// Characteristic gross revenue.
@@ -1701,6 +1704,7 @@ fn compute_corporate_report(
 
     Ok(CorporateReport {
         year: constants.year,
+        is_provisional_forecast: constants.is_provisional_forecast,
         entity_kind: profile.entity_kind,
         gross_revenue: input.revenue,
         cost_adjustments,
