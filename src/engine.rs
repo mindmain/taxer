@@ -1608,6 +1608,33 @@ pub(crate) fn compute_single_tax_advance(
     }
 }
 
+pub(crate) fn build_single_tax_schedule(
+    tax_due: Money,
+    advance_reference_tax: Money,
+    is_isa_or_flat_rate: bool,
+    advances_paid: Money,
+    constants: &AdvanceConstants,
+) -> PaymentSchedule {
+    let clean_advances = advances_paid.max_amount(Money::ZERO);
+    let balance_due = tax_due.saturating_sub_zero(clean_advances);
+    let tax_credit = clean_advances.saturating_sub_zero(tax_due);
+
+    let (next_year_advance_total, first_advance_installment, second_advance_installment) =
+        compute_single_tax_advance(advance_reference_tax, is_isa_or_flat_rate, constants);
+
+    PaymentSchedule {
+        tax_due,
+        advances_paid: clean_advances,
+        balance_due,
+        tax_credit,
+        next_year_advance_total,
+        first_advance_installment,
+        second_advance_installment,
+        june_tax_payment: balance_due + first_advance_installment,
+        november_tax_payment: second_advance_installment,
+    }
+}
+
 fn compute_payment_schedule(
     total_tax: Money,
     lm_substitute_tax: Money,

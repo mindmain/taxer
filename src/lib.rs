@@ -6,6 +6,7 @@
 //! VAT (*IVA*), and Modello F24 taxation across `2016..=2026`.
 
 pub mod constants;
+pub mod corporate;
 pub mod engine;
 pub mod error;
 pub mod money;
@@ -20,6 +21,14 @@ pub use constants::{
     CONSTANTS_2023, CONSTANTS_2024, CONSTANTS_2025, CONSTANTS_2026, CORPORATE_ADVANCE_CONSTANTS,
     CORPORATE_CONSTANTS_2025, CORPORATE_CONSTANTS_2026, ENPAM_2026, MAX_SUPPORTED_YEAR,
     MIN_SUPPORTED_YEAR,
+};
+pub use corporate::{
+    BusinessCostItem, CorporateEntityKind, CorporateInput, CorporateLedger, CorporateProfile,
+    CorporateReport, CorporateTaxCalculator, CostAdjustmentBreakdown, DirectorBreakdown,
+    DirectorCompensation, InpsSrlBasePolicy, IrapBreakdown, IrapSector, IresBreakdown,
+    IresPremialeCompliance, RolBreakdown, RolCarryover, Shareholder, ShareholderBreakdown,
+    ShareholderRole, ShellAsset, ShellAssetCategory, ShellCompanyBreakdown, ShellCompanyInput,
+    VehicleCategory,
 };
 pub use engine::{
     compute_irpef, BracketBreakdown, FlatRateBreakdown, InvestmentBreakdown, InvestmentItem,
