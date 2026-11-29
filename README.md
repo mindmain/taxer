@@ -1,18 +1,18 @@
 # taxer
 
-Minimal, exact-arithmetic **Rust library** for **Italian personal, freelance, partnership, corporate, VAT (*IVA*), and Modello F24 taxation** across the **11-year statutory window `2016..=2026`**:
+Minimal, exact-arithmetic **Rust library** for **Italian personal, freelance, partnership, corporate, VAT (*IVA*), and Modello F24 taxation** across **`2016..=2027`** (`2016..=2026` finalized statutory constants + **`2027`** `+1` *legislazione vigente* forecast; `2028+` rejected with `UnsupportedYear`):
 
-- **11 Years of Built-In Statutory Constants (`2016..=2026`)**:
-  - *IRPEF* brackets (`5` brackets `2016–2021`, `4` brackets `2022–2023`, `3` brackets `2024–2025` & `2026` `33%` middle), `19%` credit traceability (`2020+`), `120k–240k €` phase-out, and high-income cuts (`-260 €` in 2024; `-440 €` in 2026).
-  - *Regime Forfettario* ATECO caps (`25k–50k €` in `2016–2018`, `65k €` in `2019–2022`, `85k €` + `100k €` immediate exit in `2023–2026`) and historical `40%/60%` (`2016–2017`), `90%` transitional (`2018->2019`), and `50%/50%` (`2019–2026`) *Saldo e Acconto* splits.
-  - Official *INPS* circulars (`2016..=2026`) for Artisans, Merchants, *Gestione Separata*, and Corporate Directors, plus 8 professional *Casse* and supplementary pension caps (`5,164.57 €` -> `5,300.00 €` in 2026).
-  - Corporate *IRES* (`27.50%` in 2016 -> `24%` in `2017–2026`, 2025 `20%` *IRES Premiale*), instrumental *IMU* deductibility (`20% -> 50% -> 60% -> 100%`), accounting *ROL* (`2016–2018`) vs 5-year fiscal *ROL* (`2019–2026`), *IRAP* (incl. 2026 bank/insurance hike), *Società di Comodo* (`2016–2023` full vs `2024–2026` halved), and *TUIR* partial cost deductibility & traceability (`2018+` fuel, `2025+` hospitality/representation/gifts).
-- **Invoices, VAT (*IVA*) & Chronological Modello F24 (`vat`)**:
-  - Evaluates active and passive invoices (*Art. 19-bis1* objective VAT detractability + *Art. 99 c. 1 TUIR* non-detracted VAT capitalization into cost).
-  - Monthly (`6001..6012` + `6013`) and Quarterly-by-Option (`6031..6033` + `6035` + `6099` with `+1%` interest) *LIPE* liquidations (`25.82 €` threshold `2016–2023` -> `100.00 €` + Dec 16 settlement `2024–2026`, `88%` Dec 27 *Acconto IVA*).
-  - Builds unified chronological **Modello F24** schedules (`Erario`, `Regioni`, `INPS` incl. *Quadro RR* `AF/CF`, `AP/CP` `50%+50%`, and `PXX/P10` `40%+40%=80%`).
+- **12 Years of Built-In Constants (`2016..=2027`)**:
+  - *IRPEF* brackets (`5` brackets `2016–2021`, `4` brackets `2022–2023`, `3` brackets `2024–2025` & `2026–2027` `33%` middle), `19%` credit traceability (`2020+`), `120k–240k €` phase-out, and high-income cuts (`-260 €` in 2024; `-440 €` in 2026–2027).
+  - *Regime Forfettario* ATECO caps (`25k–50k €` in `2016–2018`, `65k €` in `2019–2022`, `85k €` + `100k €` immediate exit in `2023–2027`) and historical `40%/60%` (`2016–2017`), `90%` transitional (`2018->2019`), and `50%/50%` (`2019–2027`) *Saldo e Acconto* splits.
+  - Official *INPS* circulars (`2016..=2026` + `2027` pre-ISTAT forecast) for Artisans, Merchants (incl. `7.44 €` fixed maternity), *Gestione Separata*, and Corporate Directors, plus 8 professional *Casse* (incl. enacted 2027 *Cassa Forense* `18%` step-up & solidarity rates) and supplementary pension caps (`5,164.57 €` -> `5,300.00 €`).
+  - Corporate *IRES* (`27.50%` in 2016 -> `24%` in `2017–2027`, 2025 `20%` *IRES Premiale*), bank passive-interest deductibility (`96%` in 2026 -> `97%` in 2027 per *L. 199/2025*), instrumental *IMU* deductibility (`20% -> 50% -> 60% -> 100%`), accounting *ROL* (`2016–2018`) vs 5-year fiscal *ROL* (`2019–2027`), *IRAP* (incl. 2026–2028 bank/insurance hike), *Società di Comodo*, and *TUIR* partial cost deductibility & traceability.
+- **Invoices, Credit Notes (`TD04`/`TD08`), VAT (*IVA*) & Chronological Modello F24 (`vat`)**:
+  - Evaluates active and passive invoices and credit notes (*Art. 26 c. 2* & *Art. 19-bis1 D.P.R. 633/1972* + *Art. 99 c. 1 TUIR* non-detracted VAT capitalization into cost).
+  - Monthly (`6001..6012` + `6013`) and Quarterly-by-Option (`6031..6033` + `6035` + `6099` with `+1%` interest) *LIPE* liquidations (`25.82 €` threshold `2016–2023` -> `100.00 €` + Dec 16 settlement `2024–2027`, `88%` Dec 27 *Acconto IVA*).
+  - Builds unified chronological **Modello F24** schedules (`Erario`, `Regioni`, `INPS` incl. *Quadro RR* `AF/CF`, `AP/CP` `50%+50%`, and `PXX/P10` `40%+40%=80%`, including `2027 -> 2028` advances).
 - **Multi-Year Engine & Sliding Windows (`multi_year`)**:
-  - Processes multi-year invoice/tax archives (`2016..=2026`) or slices to the last `N` years (e.g. last 5 years out of 10), chaining ledgers and advances automatically while emitting structured `SimulationWarning`s when intermediate years are missing.
+  - Processes multi-year invoice/tax archives (`2016..=2027`) or slices to the last `N` years, chaining ledgers, tax/VAT/INPS advances, and **cash-principle mandatory social-security deductions** automatically while emitting `SimulationWarning`s on missing intermediate years or `2027` provisional forecasts.
 - **Pure & Safe Library**: zero CLI, zero external JSON/YAML files, minimal dependencies (`rust_decimal`, `serde`, `thiserror`), `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, zero panics.
 
 ## Personal & Multi-Year Window Example
