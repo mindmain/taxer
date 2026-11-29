@@ -115,11 +115,12 @@ pub mod vat;
 pub use constants::{
     AdvanceConstants, CorporateConstants, CostDeductibilityConstants, DirectorConstants,
     IrapConstants, IresConstants, IrpefCreditConstants, ShellAssetCoefficients,
-    ShellCompanyConstants, VatConstants, YearConstants, CONSTANTS_2016, CONSTANTS_2017,
-    CONSTANTS_2018, CONSTANTS_2019, CONSTANTS_2020, CONSTANTS_2021, CONSTANTS_2022,
-    CONSTANTS_2023, CONSTANTS_2024, CONSTANTS_2025, CONSTANTS_2026, CORPORATE_ADVANCE_CONSTANTS,
-    CORPORATE_CONSTANTS_2025, CORPORATE_CONSTANTS_2026, ENPAM_2026, MAX_SUPPORTED_YEAR,
-    MIN_SUPPORTED_YEAR,
+    ShellCompanyConstants, VatConstants, YearConstants, CASSA_FORENSE_2027, CONSTANTS_2016,
+    CONSTANTS_2017, CONSTANTS_2018, CONSTANTS_2019, CONSTANTS_2020, CONSTANTS_2021,
+    CONSTANTS_2022, CONSTANTS_2023, CONSTANTS_2024, CONSTANTS_2025, CONSTANTS_2026,
+    CONSTANTS_2027, CORPORATE_ADVANCE_CONSTANTS, CORPORATE_CONSTANTS_2025,
+    CORPORATE_CONSTANTS_2026, CORPORATE_CONSTANTS_2027, ENPAM_2026, LATEST_FINALIZED_YEAR,
+    MAX_FORECAST_YEARS_AHEAD, MAX_SUPPORTED_YEAR, MIN_SUPPORTED_YEAR,
 };
 pub use corporate::{
     BusinessCostItem, CorporateEntityKind, CorporateInput, CorporateLedger, CorporateProfile,
@@ -149,10 +150,12 @@ pub use social_security::{
     SocialSecurityCalculator,
 };
 pub use vat::{
-    build_corporate_f24_schedule, build_personal_f24_schedule, compute_invoices_and_vat,
-    evaluate_passive_invoice, ActiveInvoice, EvaluatedPassiveInvoice, ExpenseCategory, F24LineItem,
-    F24PaymentEvent, F24Schedule, F24Section, InvoiceAggregation, PassiveInvoice, VatAnnualReport,
-    VatPeriodLiquidation, VatPeriodicity, VatRate,
+    build_corporate_f24_schedule, build_personal_f24_schedule,
+    build_personal_f24_schedule_with_constants, compute_invoices_and_vat,
+    compute_invoices_and_vat_with_constants, evaluate_passive_invoice, ActiveInvoice,
+    EvaluatedPassiveInvoice, ExpenseCategory, F24LineItem, F24PaymentEvent, F24Schedule,
+    F24Section, InvoiceAggregation, PassiveInvoice, VatAnnualReport, VatPeriodLiquidation,
+    VatPeriodicity, VatRate,
 };
 
 /// Common trait for any tax profile or custom calculator producing a [`TaxReport`].
@@ -2858,6 +2861,147 @@ mod statutory_audit_regression_tests {
         let r24_no_disc = merch_first.calculate_revenue(2024, Money::from_euros(10_000))?;
         // 2024 Merchant minimale €18,415 * 24.48% = €4,507.99 + €7.44 maternity = €4,515.43 (100%, no -50%!)
         assert_eq!(r24_no_disc.social_security_due.format_fixed2(), "4515.43");
+        Ok(())
+    }
+
+    #[test]
+    fn forecast_2027_vs_2028_block_f24_advances_credit_notes_and_auto_cash_inps() -> Result<()> {
+        // 1. Forecast horizon rule (`LATEST_FINALIZED_YEAR = 2026`, `MAX_SUPPORTED_YEAR = 2027`):
+        //    - `2027` (`+1` year) succeeds with `is_provisional_forecast == true` and enacted 2027 laws
+        //      (Cassa Forense 18% subjective rate; Bank 97% passive-interest deductibility per L. 199/2025),
+        //    - `2028` (`+2` years, since 2027 has not concluded) MUST fail with `UnsupportedYear { year: 2028 }`!
+        assert_eq!(LATEST_FINALIZED_YEAR, 2026);
+        assert_eq!(MAX_SUPPORTED_YEAR, 2027);
+        assert!(matches!(
+            YearConstants::for_year(2028),
+            Err(TaxError::UnsupportedYear { year: 2028 })
+        ));
+        assert!(matches!(
+            TaxProfile::ordinary().calculate_revenue(2028, Money::from_euros(30_000)),
+            Err(TaxError::UnsupportedYear { year: 2028 })
+        ));
+        assert!(matches!(
+            compute_invoices_and_vat(2028, VatPeriodicity::Monthly, &[], &[], Money::ZERO, Money::ZERO),
+            Err(TaxError::UnsupportedYear { year: 2028 })
+        ));
+
+        // 2027 Cassa Forense 18% enacted step-up (€100k * 18% = €18,000 subj + €4,000 integ = €22,000):
+        let lawyer = TaxProfile::ordinary().social_security(SocialSecurityFund::CassaForense);
+        let r27_law = lawyer.calculate_revenue(2027, Money::from_euros(100_000))?;
+        assert!(r27_law.is_provisional_forecast);
+        assert_eq!(r27_law.deductible_social_security.format_fixed2(), "18000.00");
+        assert_eq!(r27_law.social_security_due.format_fixed2(), "22000.00");
+
+        // 2027 Bank 97% passive-interest deductibility (L. 199/2025 art. 1 cc. 133–136):
+        // €500k revenue, €100k passive interest -> €97k deductible -> €403,000 base in both IRES and IRAP!
+        let bank = CorporateProfile::spa().irap_sector(IrapSector::BankOrFinancial);
+        let b27 = bank.calculate(
+            2027,
+            &CorporateInput {
+                revenue: Money::from_euros(500_000),
+                interest_expense: Money::from_euros(100_000),
+                ..Default::default()
+            },
+        )?;
+        assert!(b27.is_provisional_forecast);
+        assert_eq!(b27.ires.taxable_base.format_fixed2(), "403000.00");
+        assert_eq!(b27.irap.taxable_base.format_fixed2(), "403000.00");
+
+        // 2. `build_personal_f24_schedule` for `2027` (and even custom `2029` via `for_year_or_latest`)
+        //    emits ALL 2028 tax advances (`1790`/`1791`) AND variable INPS advances (`PXX`)!
+        let gs_forf = TaxProfile::flat_rate(ActivitySector::Professional)
+            .social_security(SocialSecurityFund::InpsSeparate);
+        let r27_gs = gs_forf.calculate_revenue(2027, Money::from_euros(50_000))?;
+        let f24_27 = build_personal_f24_schedule(&gs_forf, &r27_gs, None, Money::ZERO);
+        assert!(f24_27.next_year_inps_variable_advance_total.is_positive());
+        assert!(f24_27.events.iter().any(|ev| {
+            ev.due_date == (2028, 6, 30)
+                && ev.items.iter().any(|it| it.code == "1790" && it.reference_year == 2028)
+                && ev.items.iter().any(|it| it.code == "PXX" && it.reference_year == 2028)
+        }));
+        assert!(f24_27.events.iter().any(|ev| {
+            ev.due_date == (2028, 11, 30)
+                && ev.items.iter().any(|it| it.code == "1791" && it.reference_year == 2028)
+                && ev.items.iter().any(|it| it.code == "PXX" && it.reference_year == 2028)
+        }));
+
+        // 3. Active & Passive Credit Notes (`TD04`/`TD08`, Art. 26 c. 2 D.P.R. 633/1972):
+        //    - Active invoice €10,000 (+€2,200 VAT, €2,000 withholding) + TD04 credit note -€2,000 (-€440 VAT, -€400 wh)
+        //      -> net revenue €8,000.00, active VAT €1,760.00, withholding €1,600.00!
+        //    - Passive invoice €3,000 (+€660 VAT) + supplier TD04 credit note -€500 (-€110 VAT)
+        //      -> net operating cost €2,500.00, detractable VAT €550.00 -> M03 VAT due = €1,210.00!
+        let (agg_cn, vat_cn) = compute_invoices_and_vat(
+            2027,
+            VatPeriodicity::Monthly,
+            &[
+                ActiveInvoice::new(3, Money::from_euros(10_000), VatRate::Standard22)
+                    .with_withholding(Rate::from_percent(20)),
+                ActiveInvoice::credit_note(3, Money::from_euros(2_000), VatRate::Standard22)
+                    .with_withholding(Rate::from_percent(20)),
+            ],
+            &[
+                PassiveInvoice::new(
+                    3,
+                    Money::from_euros(3_000),
+                    VatRate::Standard22,
+                    ExpenseCategory::OrdinaryBusiness,
+                ),
+                PassiveInvoice::new(
+                    3,
+                    Money::from_euros(-500), // negative net_amount directly supported too!
+                    VatRate::Standard22,
+                    ExpenseCategory::OrdinaryBusiness,
+                ),
+            ],
+            Money::ZERO,
+            Money::ZERO,
+        )?;
+        assert!(vat_cn.is_provisional_forecast);
+        assert_eq!(agg_cn.net_revenue.format_fixed2(), "8000.00");
+        assert_eq!(agg_cn.total_withholding_taxes.format_fixed2(), "1600.00");
+        assert_eq!(agg_cn.deductible_operating_costs.format_fixed2(), "2500.00");
+        assert_eq!(vat_cn.periods[2].payment_due.format_fixed2(), "1210.00");
+
+        // 4. Multi-year `2025..=2027` automatic cash-principle INPS Gestione Separata deduction
+        //    (Art. 1 c. 64 L. 190/2014) + `ProvisionalForecastYears` warning on 2027:
+        //    - 2025 (Year 1, €50k -> €39k base -> €10,167.30 GS): €0 paid in 2025 -> `auto_deducted_contributions == €0.00`!
+        //    - 2026 (Year 2, €50k): pays €10,167.30 Saldo 2025 + €8,133.84 (80%) Acconti 2026 = €18,301.14 cash deducted!
+        //    - 2027 (Year 3, €50k): pays €2,033.46 Saldo 2026 + €8,133.84 Acconti 2027 = €10,167.30 steady-state cash deducted!
+        let sim_25_27 = gs_forf.calculate_multi_year(
+            (2025..=2027)
+                .map(|year| PersonalYearEntry {
+                    year,
+                    active_invoices: vec![ActiveInvoice::new(
+                        6,
+                        Money::from_euros(50_000),
+                        VatRate::ZeroExempt,
+                    )],
+                    ..Default::default()
+                })
+                .collect(),
+            None,
+        )?;
+        assert_eq!(sim_25_27.years[0].auto_deducted_contributions, Money::ZERO);
+        assert_eq!(
+            sim_25_27.years[1]
+                .auto_deducted_contributions
+                .format_fixed2(),
+            "18301.14"
+        );
+        assert_eq!(
+            sim_25_27.years[2]
+                .auto_deducted_contributions
+                .format_fixed2(),
+            "10167.30"
+        );
+        assert!(matches!(
+            sim_25_27.warnings.as_slice(),
+            [SimulationWarning::ProvisionalForecastYears {
+                forecast_years,
+                baseline_statutory_year: 2026,
+                ..
+            }] if forecast_years.as_slice() == [2027]
+        ));
         Ok(())
     }
 }
