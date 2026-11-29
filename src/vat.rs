@@ -15,7 +15,7 @@ use crate::corporate::{BusinessCostItem, CorporateReport, VehicleCategory};
 use crate::engine::{TaxCredit, TaxReport};
 use crate::error::Result;
 use crate::money::{Money, Rate};
-use crate::profile::{InpsDiscount, SocialSecurityFund, SocialSecuritySettings, TaxProfile, TaxRegime};
+use crate::profile::{SocialSecurityFund, TaxProfile, TaxRegime};
 use crate::social_security::compute_social_security;
 
 /// Statutory VAT (*IVA*) rate tier (*Art. 16 D.P.R. 633/1972*).
@@ -1209,8 +1209,19 @@ pub struct F24LineItem {
     pub reference_year: i32,
     /// Clear English description of the tax/installment.
     pub description: String,
-    /// Payable amount (`> 0.00 €`).
+    /// Payable debit amount (*importo a debito versato*, `>= 0.00 €`).
     pub amount: Money,
+    /// Compensated credit amount (*importo a credito compensato*, `>= 0.00 €`, *Art. 17 D.Lgs. 241/1997*).
+    #[serde(default)]
+    pub credit_amount: Money,
+}
+
+impl F24LineItem {
+    /// Net signed cash impact of this F24 row (`amount - credit_amount`).
+    #[must_use]
+    pub fn net_amount(&self) -> Money {
+        self.amount - self.credit_amount
+    }
 }
 
 /// Aggregated F24 payment deadline grouping all rows due on `due_date`.
@@ -1220,7 +1231,13 @@ pub struct F24PaymentEvent {
     pub due_date: (i32, u8, u8),
     /// Individual tribute/contribution rows due on this date.
     pub items: Vec<F24LineItem>,
-    /// Total F24 cash outlay on `due_date`.
+    /// Gross sum of debit columns (*totale importi a debito*) on `due_date`.
+    #[serde(default)]
+    pub total_debit: Money,
+    /// Gross sum of credit columns (*totale importi a credito compensati*) on `due_date`.
+    #[serde(default)]
+    pub total_credit: Money,
+    /// Net F24 cash outlay (*Saldo Finale Euro* = `max(total_debit - total_credit, 0)`) on `due_date`.
     pub total_amount: Money,
 }
 
@@ -1229,11 +1246,25 @@ pub struct F24PaymentEvent {
 pub struct F24Schedule {
     /// Ordered payment deadlines `(year, month, day)`.
     pub events: Vec<F24PaymentEvent>,
-    /// Grand total across all scheduled F24 deadlines.
+    /// Grand total net cash payable across all scheduled F24 deadlines.
     pub total_scheduled_payments: Money,
     /// Next-year variable *INPS* advance total forecast (*Quadro RR*: `100%` `50%+50%` for IVS excess;
     /// `80%` `40%+40%` for *Gestione Separata*).
     pub next_year_inps_variable_advance_total: Money,
+    /// Whole-Euro *Quadro RR* variable / *Gestione Separata* balance (*Saldo*) due in June of `year + 1`.
+    #[serde(default)]
+    pub current_year_inps_var_saldo: Money,
+    /// Total prior-year *Quadro RR* *INPS* credits compensated on F24 during `year + 1`
+    /// (reduces `year + 1` deductible *INPS* under *Risposta AdE n. 400/E/2019*).
+    #[serde(default)]
+    pub inps_credit_compensated_in_next_year: Money,
+    /// Uncompensated *Erario* tax credit remaining after `year + 1` F24s, carried forward into
+    /// `year + 1`'s declaration (*Quadro RX -> Rigo LM43 / RN36*).
+    #[serde(default)]
+    pub uncompensated_tax_credit: Money,
+    /// Uncompensated *Quadro RR* *INPS* credits remaining after `year + 1` F24s, keyed by origin year.
+    #[serde(default)]
+    pub remaining_inps_credits: BTreeMap<i32, Money>,
 }
 
 fn push_f24(
@@ -1252,22 +1283,57 @@ fn push_f24(
             reference_year,
             description: description.into(),
             amount,
+            credit_amount: Money::ZERO,
         });
     }
+}
+
+fn push_f24_credit(
+    map: &mut BTreeMap<(i32, u8, u8), Vec<F24LineItem>>,
+    due_date: (i32, u8, u8),
+    section: F24Section,
+    code: &str,
+    reference_year: i32,
+    description: impl Into<String>,
+    credit_amount: Money,
+) {
+    if credit_amount.is_positive() {
+        map.entry(due_date).or_default().push(F24LineItem {
+            section,
+            code: code.to_owned(),
+            reference_year,
+            description: description.into(),
+            amount: Money::ZERO,
+            credit_amount,
+        });
+    }
+}
+
+#[derive(Debug, Default)]
+struct F24CarryoverMeta {
+    current_year_inps_var_saldo: Money,
+    inps_credit_compensated_in_next_year: Money,
+    uncompensated_tax_credit: Money,
+    remaining_inps_credits: BTreeMap<i32, Money>,
 }
 
 fn finalize_f24(
     map: BTreeMap<(i32, u8, u8), Vec<F24LineItem>>,
     inps_var_adv_total: Money,
+    meta: F24CarryoverMeta,
 ) -> F24Schedule {
     let mut events = Vec::with_capacity(map.len());
     let mut grand_total = Money::ZERO;
     for (due_date, items) in map {
-        let total_amount: Money = items.iter().map(|i| i.amount).sum();
+        let total_debit: Money = items.iter().map(|i| i.amount).sum();
+        let total_credit: Money = items.iter().map(|i| i.credit_amount).sum();
+        let total_amount = total_debit.saturating_sub_zero(total_credit);
         grand_total = grand_total + total_amount;
         events.push(F24PaymentEvent {
             due_date,
             items,
+            total_debit,
+            total_credit,
             total_amount,
         });
     }
@@ -1275,6 +1341,10 @@ fn finalize_f24(
         events,
         total_scheduled_payments: grand_total,
         next_year_inps_variable_advance_total: inps_var_adv_total,
+        current_year_inps_var_saldo: meta.current_year_inps_var_saldo,
+        inps_credit_compensated_in_next_year: meta.inps_credit_compensated_in_next_year,
+        uncompensated_tax_credit: meta.uncompensated_tax_credit,
+        remaining_inps_credits: meta.remaining_inps_credits,
     }
 }
 
@@ -1345,30 +1415,77 @@ pub fn build_personal_f24_schedule_with_constants(
         (Money::ZERO, report.income_tax)
     };
 
-    // Art. 17 D.Lgs. 241/1997 horizontal F24 compensation: cascade any excess prepayment credit
-    // across Quadro LM (1792) -> Quadro RN (4001) -> IVAFE (4043) -> RT (1100) -> Crypto (1715) -> RM (1242)
-    // so June F24 balance rows always sum identically to `report.payment_schedule.balance_due`.
-    let clean_tax_adv = report.payment_schedule.advances_paid;
-    let lm_saldo = lm_tax.saturating_sub_zero(clean_tax_adv);
-    let rem_after_lm = clean_tax_adv.saturating_sub_zero(lm_tax);
-    let rn_saldo = rn_tax.saturating_sub_zero(rem_after_lm);
-    let rem_adv_after_inc = rem_after_lm.saturating_sub_zero(rn_tax);
-    let ivafe_saldo = report
-        .investments
-        .ivafe_tax
-        .saturating_sub_zero(rem_adv_after_inc);
-    let rem_after_ivafe = rem_adv_after_inc.saturating_sub_zero(report.investments.ivafe_tax);
-    let rt_saldo = report.investments.rt_tax.saturating_sub_zero(rem_after_ivafe);
-    let rem_after_rt = rem_after_ivafe.saturating_sub_zero(report.investments.rt_tax);
-    let crypto_saldo = report
-        .investments
-        .crypto_tax
-        .saturating_sub_zero(rem_after_rt);
-    let rem_after_crypto = rem_after_rt.saturating_sub_zero(report.investments.crypto_tax);
-    let rm_saldo = report
-        .investments
-        .rm_tax
-        .saturating_sub_zero(rem_after_crypto);
+    // Art. 17 D.Lgs. 241/1997 & Modello Redditi PF (Quadri LM / RN / RX):
+    // - In active Forfettario (Quadro LM) and Ordinary IRPEF (Quadro RN), excess prepayments
+    //   (`prior_credit_applied + advances_paid > lm_tax / rn_tax`) generate an explicit F24 credit
+    //   row (`1792` or `4001`) that offsets Erario debits first and INPS/Regioni horizontally next,
+    //   with any unused remainder carried forward to next year's Rigo LM43 / RN36.
+    // - In InvestmentOnly (no Quadro LM/RN), any `advances_paid` cascades directly across IVAFE/RT/Crypto/RM.
+    let total_tax_prepay =
+        report.payment_schedule.prior_credit_applied + report.payment_schedule.advances_paid;
+    let (
+        lm_saldo,
+        rn_saldo,
+        ivafe_saldo,
+        rt_saldo,
+        crypto_saldo,
+        rm_saldo,
+        erario_credit_code,
+        erario_credit_desc,
+        mut erario_credit_avail,
+    ) = if is_active_fr {
+        let lm_s = lm_tax.saturating_sub_zero(total_tax_prepay);
+        let rem_lm = total_tax_prepay.saturating_sub_zero(lm_tax);
+        let rn_s = rn_tax.saturating_sub_zero(rem_lm);
+        let lm_cred = rem_lm.saturating_sub_zero(rn_tax);
+        (
+            lm_s,
+            rn_s,
+            report.investments.ivafe_tax,
+            report.investments.rt_tax,
+            report.investments.crypto_tax,
+            report.investments.rm_tax,
+            "1792",
+            "Regime Forfettario substitute tax credit (compensazione)",
+            lm_cred,
+        )
+    } else if matches!(profile.regime, TaxRegime::InvestmentOnly) {
+        let rn_s = rn_tax.saturating_sub_zero(total_tax_prepay);
+        let rem_inc = total_tax_prepay.saturating_sub_zero(rn_tax);
+        let iv_s = report.investments.ivafe_tax.saturating_sub_zero(rem_inc);
+        let rem_iv = rem_inc.saturating_sub_zero(report.investments.ivafe_tax);
+        let rt_s = report.investments.rt_tax.saturating_sub_zero(rem_iv);
+        let rem_rt = rem_iv.saturating_sub_zero(report.investments.rt_tax);
+        let cr_s = report.investments.crypto_tax.saturating_sub_zero(rem_rt);
+        let rem_cr = rem_rt.saturating_sub_zero(report.investments.crypto_tax);
+        let rm_s = report.investments.rm_tax.saturating_sub_zero(rem_cr);
+        let rem_rm = rem_cr.saturating_sub_zero(report.investments.rm_tax);
+        (
+            Money::ZERO,
+            rn_s,
+            iv_s,
+            rt_s,
+            cr_s,
+            rm_s,
+            "4001",
+            "IRPEF income tax credit (compensazione)",
+            rem_rm,
+        )
+    } else {
+        let rn_s = rn_tax.saturating_sub_zero(total_tax_prepay);
+        let rn_cred = total_tax_prepay.saturating_sub_zero(rn_tax);
+        (
+            Money::ZERO,
+            rn_s,
+            report.investments.ivafe_tax,
+            report.investments.rt_tax,
+            report.investments.crypto_tax,
+            report.investments.rm_tax,
+            "4001",
+            "IRPEF income tax credit (compensazione)",
+            rn_cred,
+        )
+    };
 
     push_f24(
         &mut map,
@@ -1493,14 +1610,19 @@ pub fn build_personal_f24_schedule_with_constants(
         iv_adv2,
     );
 
-    // 3. INPS Fixed Quarterly Installments (AF/CF) & Quadro RR Variable Saldo + Advances!
+    // 3. INPS Fixed Quarterly Installments (AF/CF) & Quadro RR Variable Saldo/Credito + Advances!
     let mut inps_var_adv_total = Money::ZERO;
+    let mut curr_inps_var_saldo = Money::ZERO;
+    let mut inps_var_code = "PXX";
+    let mut curr_inps_var_credit = Money::ZERO;
+
     if let (Some(ss_cfg), Some(ss_rep)) = (&profile.social_security, &report.social_security) {
         match ss_cfg.fund {
             SocialSecurityFund::InpsArtisans | SocialSecurityFund::InpsMerchants => {
                 let is_art = ss_cfg.fund == SocialSecurityFund::InpsArtisans;
                 let fixed_code = if is_art { "AF" } else { "CF" };
                 let var_code = if is_art { "AP" } else { "CP" };
+                inps_var_code = var_code;
 
                 let q_dates = [(y, 5, 16), (y, 8, 20), (y, 11, 16), (next_y, 2, 16)];
                 for (q_idx, (&q_amt, &q_date)) in ss_rep
@@ -1520,9 +1642,12 @@ pub fn build_personal_f24_schedule_with_constants(
                     );
                 }
 
-                let var_saldo = ss_rep
-                    .variable_contribution
-                    .saturating_sub_zero(inps_variable_advances_paid.max_amount(Money::ZERO));
+                // Modello Redditi PF Quadro RR Sez. I: declaration balance/credit in whole Euros.
+                let rr_var_due = ss_rep.variable_contribution.round_euros();
+                let rr_var_adv = inps_variable_advances_paid.max_amount(Money::ZERO).round_euros();
+                let var_saldo = rr_var_due.saturating_sub_zero(rr_var_adv);
+                curr_inps_var_saldo = var_saldo;
+                curr_inps_var_credit = rr_var_adv.saturating_sub_zero(rr_var_due);
                 push_f24(
                     &mut map,
                     june_date,
@@ -1574,9 +1699,14 @@ pub fn build_personal_f24_schedule_with_constants(
                 } else {
                     "PXX"
                 };
-                let gs_saldo = ss_rep
-                    .total_due
-                    .saturating_sub_zero(inps_variable_advances_paid.max_amount(Money::ZERO));
+                inps_var_code = code;
+
+                // Modello Redditi PF Quadro RR Sez. II: declaration balance/credit in whole Euros.
+                let rr_due = ss_rep.total_due.round_euros();
+                let rr_adv = inps_variable_advances_paid.max_amount(Money::ZERO).round_euros();
+                let gs_saldo = rr_due.saturating_sub_zero(rr_adv);
+                curr_inps_var_saldo = gs_saldo;
+                curr_inps_var_credit = rr_adv.saturating_sub_zero(rr_due);
                 push_f24(
                     &mut map,
                     june_date,
@@ -1587,26 +1717,23 @@ pub fn build_personal_f24_schedule_with_constants(
                     gs_saldo,
                 );
 
-                // Art. 1 c. 212 L. 662/1996 (Quadro RR Sez. II): 80% advance = 40% June + 40% November!
-                let next_ss = compute_social_security(
-                    &next_year_constants.social_security,
-                    &SocialSecuritySettings {
-                        inps_discount: InpsDiscount::None,
-                        ..*ss_cfg
-                    },
-                    ss_rep.pensionable_income,
-                    report.gross_revenue,
-                    false,
-                );
-                inps_var_adv_total = next_ss
-                    .total_due
+                // Art. 1 c. 212 L. 662/1996 (Quadro RR Sez. II): 80% advance paid in two equal 40% installments!
+                let next_rate = if ss_cfg.other_mandatory_coverage {
+                    next_year_constants.social_security.separate_scheme.reduced_rate
+                } else {
+                    next_year_constants.social_security.separate_scheme.full_rate
+                };
+                let next_base = ss_rep
+                    .pensionable_income
+                    .max_amount(Money::ZERO)
+                    .min_amount(next_year_constants.social_security.separate_scheme.income_cap);
+                let adv_80 = next_base
+                    .mul_rate(next_rate)
                     .mul_rate(Rate::from_percent(80))
                     .round_cents();
-                if inps_var_adv_total.is_positive() {
-                    let first = inps_var_adv_total
-                        .mul_rate(Rate::from_percent(50))
-                        .round_cents();
-                    let second = inps_var_adv_total - first;
+                if adv_80.is_positive() {
+                    let each_rata = adv_80.mul_rate(Rate::from_percent(50)).round_cents();
+                    inps_var_adv_total = each_rata + each_rata;
                     push_f24(
                         &mut map,
                         june_date,
@@ -1614,7 +1741,7 @@ pub fn build_personal_f24_schedule_with_constants(
                         code,
                         next_y,
                         "INPS Gestione Separata 1st advance (40%)",
-                        first,
+                        each_rata,
                     );
                     push_f24(
                         &mut map,
@@ -1623,7 +1750,7 @@ pub fn build_personal_f24_schedule_with_constants(
                         code,
                         next_y,
                         "INPS Gestione Separata 2nd advance (40%)",
-                        second,
+                        each_rata,
                     );
                 }
             }
@@ -1631,7 +1758,147 @@ pub fn build_personal_f24_schedule_with_constants(
         }
     }
 
-    finalize_f24(map, inps_var_adv_total)
+    // 4. Vertical & Horizontal F24 Credit Compensation (Art. 17 D.Lgs. 241/1997 & Quadro RR/RX):
+    //    - Assemble prior-year carried INPS credits + current year's Quadro RR INPS credit (oldest first).
+    //    - On `june_date` and `nov_date`: apply vertical INPS first, vertical Erario next, then
+    //      horizontal Erario -> INPS/Regioni and horizontal INPS -> Erario/Regioni.
+    let mut inps_credit_pool: BTreeMap<i32, (Money, Money)> = BTreeMap::new();
+    for (&orig_y, &amt) in &report.updated_ledger.carried_inps_credits {
+        if amt.is_positive() && orig_y < y {
+            inps_credit_pool.insert(orig_y, (amt, Money::ZERO));
+        }
+    }
+    if curr_inps_var_credit.is_positive() {
+        inps_credit_pool.insert(y, (curr_inps_var_credit, Money::ZERO));
+    }
+
+    let mut total_inps_credit_compensated = Money::ZERO;
+    for target_date in [june_date, nov_date] {
+        let (mut rem_inps, mut rem_erario, mut rem_regioni) = match map.get(&target_date) {
+            Some(items) => {
+                let mut i_sum = Money::ZERO;
+                let mut e_sum = Money::ZERO;
+                let mut r_sum = Money::ZERO;
+                for it in items {
+                    match it.section {
+                        F24Section::Inps => i_sum = i_sum + it.amount,
+                        F24Section::Erario => e_sum = e_sum + it.amount,
+                        F24Section::Regioni => r_sum = r_sum + it.amount,
+                    }
+                }
+                (i_sum, e_sum, r_sum)
+            }
+            None => continue,
+        };
+        if !(rem_inps + rem_erario + rem_regioni).is_positive() {
+            continue;
+        }
+
+        let mut inps_used_on_date: BTreeMap<i32, Money> = BTreeMap::new();
+        let mut erario_used_on_date = Money::ZERO;
+
+        // 4a. Vertical INPS compensation (oldest origin_year first).
+        for (&orig_y, (avail_init, used_so_far)) in &mut inps_credit_pool {
+            if !rem_inps.is_positive() {
+                break;
+            }
+            let avail = avail_init.saturating_sub_zero(*used_so_far);
+            let take = avail.min_amount(rem_inps);
+            if take.is_positive() {
+                *used_so_far = *used_so_far + take;
+                rem_inps = rem_inps - take;
+                total_inps_credit_compensated = total_inps_credit_compensated + take;
+                *inps_used_on_date.entry(orig_y).or_insert(Money::ZERO) =
+                    inps_used_on_date.get(&orig_y).copied().unwrap_or(Money::ZERO) + take;
+            }
+        }
+
+        // 4b. Vertical Erario compensation.
+        if erario_credit_avail.is_positive() && rem_erario.is_positive() {
+            let take = erario_credit_avail.min_amount(rem_erario);
+            erario_credit_avail = erario_credit_avail - take;
+            rem_erario = rem_erario - take;
+            erario_used_on_date = erario_used_on_date + take;
+        }
+
+        // 4c. Horizontal Erario -> INPS, then Regioni.
+        if erario_credit_avail.is_positive() && rem_inps.is_positive() {
+            let take = erario_credit_avail.min_amount(rem_inps);
+            erario_credit_avail = erario_credit_avail - take;
+            erario_used_on_date = erario_used_on_date + take;
+        }
+        if erario_credit_avail.is_positive() && rem_regioni.is_positive() {
+            let take = erario_credit_avail.min_amount(rem_regioni);
+            erario_credit_avail = erario_credit_avail - take;
+            rem_regioni = rem_regioni - take;
+            erario_used_on_date = erario_used_on_date + take;
+        }
+
+        // 4d. Horizontal INPS -> Erario, then Regioni.
+        for (&orig_y, (avail_init, used_so_far)) in &mut inps_credit_pool {
+            let avail = avail_init.saturating_sub_zero(*used_so_far);
+            if !avail.is_positive() || !(rem_erario + rem_regioni).is_positive() {
+                continue;
+            }
+            let take_e = avail.min_amount(rem_erario);
+            let rem_avail = avail - take_e;
+            let take_r = rem_avail.min_amount(rem_regioni);
+            let take = take_e + take_r;
+            if take.is_positive() {
+                *used_so_far = *used_so_far + take;
+                rem_erario = rem_erario - take_e;
+                rem_regioni = rem_regioni - take_r;
+                total_inps_credit_compensated = total_inps_credit_compensated + take;
+                *inps_used_on_date.entry(orig_y).or_insert(Money::ZERO) =
+                    inps_used_on_date.get(&orig_y).copied().unwrap_or(Money::ZERO) + take;
+            }
+        }
+
+        push_f24_credit(
+            &mut map,
+            target_date,
+            F24Section::Erario,
+            erario_credit_code,
+            y,
+            erario_credit_desc,
+            erario_used_on_date,
+        );
+        for (orig_y, cred_amt) in inps_used_on_date {
+            push_f24_credit(
+                &mut map,
+                target_date,
+                F24Section::Inps,
+                inps_var_code,
+                orig_y,
+                "INPS prior excess contribution credit (compensazione)",
+                cred_amt,
+            );
+        }
+    }
+
+    let mut remaining_inps_credits = BTreeMap::new();
+    for (orig_y, (avail_init, used_in_next_y)) in inps_credit_pool {
+        // Quadro RR carries forward uncompensated prior credit after subtracting whole-Euro F24 usage.
+        let rem = if used_in_next_y.is_positive() {
+            avail_init.saturating_sub_zero(used_in_next_y.round_euros())
+        } else {
+            avail_init
+        };
+        if rem.is_positive() {
+            remaining_inps_credits.insert(orig_y, rem);
+        }
+    }
+
+    finalize_f24(
+        map,
+        inps_var_adv_total,
+        F24CarryoverMeta {
+            current_year_inps_var_saldo: curr_inps_var_saldo,
+            inps_credit_compensated_in_next_year: total_inps_credit_compensated,
+            uncompensated_tax_credit: erario_credit_avail,
+            remaining_inps_credits,
+        },
+    )
 }
 
 /// Builds the complete chronological **Modello F24** schedule for a corporate/partnership [`CorporateReport`]
@@ -1708,5 +1975,5 @@ pub fn build_corporate_f24_schedule(
         report.irap_payment_schedule.second_advance_installment,
     );
 
-    finalize_f24(map, Money::ZERO)
+    finalize_f24(map, Money::ZERO, F24CarryoverMeta::default())
 }

@@ -225,14 +225,18 @@ fn record_forecast_warning(forecast_years: Vec<i32>, warnings: &mut Vec<Simulati
 struct PriorCashSocialSecurityState {
     /// Q4 of `Y - 1` Artisan/Merchant fixed minimum paid on Feb 16 of `Y`.
     inps_fixed_q4: Money,
-    /// `Y - 1` variable IVS or Gestione Separata balance (*Saldo*) paid on June 30 of `Y`.
+    /// `Y - 1` whole-Euro *Quadro RR* variable IVS or Gestione Separata balance (*Saldo*) paid on June 30 of `Y`.
     inps_var_saldo: Money,
+    /// Prior-year *Quadro RR* *INPS* credits compensated on F24 during calendar year `Y`
+    /// (subtracted from `Y`'s deductible *INPS* under *Risposta AdE n. 400/E/2019*).
+    inps_credit_compensated: Money,
     /// `Y - 1` professional *Cassa* autoliquidazione balance above minimum paid during `Y`.
     cassa_balance: Money,
 }
 
 /// Computes mandatory social-security contributions actually paid in cash during calendar year `Y`
-/// (*Art. 10, c. 1, lett. e TUIR* & *Art. 1, c. 64, L. 190/2014*) on a non-circular pensionable base.
+/// (*Art. 10, c. 1, lett. e TUIR*, *Art. 1, c. 64, L. 190/2014*, & *Risposta AdE n. 400/E/2019*)
+/// on a non-circular pensionable base.
 fn compute_cash_social_security_in_year(
     profile: &TaxProfile,
     constants: &YearConstants,
@@ -266,7 +270,7 @@ fn compute_cash_social_security_in_year(
                         .revenue
                         .max_amount(Money::ZERO)
                         .mul_rate(settings.sector.profitability_coefficient())
-                        .round_cents(),
+                        .round_euros(),
                     true,
                 )
             }
@@ -292,27 +296,31 @@ fn compute_cash_social_security_in_year(
     match ss_cfg.fund {
         SocialSecurityFund::InpsArtisans | SocialSecurityFund::InpsMerchants => {
             // Paid in calendar year Y: Q1 (May 16), Q2 (Aug 20), Q3 (Nov 16) of Y +
-            // (if consecutive) Q4 of Y-1 (Feb 16 Y) + Y-1 variable Saldo (Jun 30 Y) + Y variable advances (Jun/Nov Y).
+            // (if consecutive) Q4 of Y-1 (Feb 16 Y) + Y-1 variable Saldo (Jun 30 Y) + Y variable advances (Jun/Nov Y)
+            // minus any prior-year INPS credit compensated on F24 in Y (Risposta AdE 400/E/2019).
             let curr_q1_q2_q3: Money = curr_ss
                 .fixed_quarterly_installments
                 .iter()
                 .take(3)
                 .copied()
                 .sum();
-            let from_prev = if is_consecutive {
-                prior_ss.inps_fixed_q4 + prior_ss.inps_var_saldo
+            let (from_prev, comp) = if is_consecutive {
+                (
+                    prior_ss.inps_fixed_q4 + prior_ss.inps_var_saldo,
+                    prior_ss.inps_credit_compensated,
+                )
             } else {
-                Money::ZERO
+                (Money::ZERO, Money::ZERO)
             };
-            from_prev + curr_q1_q2_q3 + inps_adv_paid
+            from_prev + curr_q1_q2_q3 + inps_adv_paid - comp
         }
         SocialSecurityFund::InpsSeparate => {
-            let from_prev = if is_consecutive {
-                prior_ss.inps_var_saldo
+            let (from_prev, comp) = if is_consecutive {
+                (prior_ss.inps_var_saldo, prior_ss.inps_credit_compensated)
             } else {
-                Money::ZERO
+                (Money::ZERO, Money::ZERO)
             };
-            from_prev + inps_adv_paid
+            from_prev + inps_adv_paid - comp
         }
         SocialSecurityFund::CassaForense
         | SocialSecurityFund::Inarcassa
@@ -351,7 +359,7 @@ fn next_prior_cash_social_security_state(
     profile: &TaxProfile,
     constants: &YearConstants,
     tax_report: &TaxReport,
-    inps_adv_paid: Money,
+    f24_schedule: &F24Schedule,
 ) -> PriorCashSocialSecurityState {
     let (Some(ss_cfg), Some(ss_rep)) = (&profile.social_security, &tax_report.social_security)
     else {
@@ -370,15 +378,15 @@ fn next_prior_cash_social_security_state(
                     .get(3)
                     .copied()
                     .unwrap_or(Money::ZERO),
-                inps_var_saldo: ss_rep
-                    .variable_contribution
-                    .saturating_sub_zero(inps_adv_paid),
+                inps_var_saldo: f24_schedule.current_year_inps_var_saldo,
+                inps_credit_compensated: f24_schedule.inps_credit_compensated_in_next_year,
                 cassa_balance: Money::ZERO,
             }
         }
         SocialSecurityFund::InpsSeparate => PriorCashSocialSecurityState {
             inps_fixed_q4: Money::ZERO,
-            inps_var_saldo: ss_rep.total_due.saturating_sub_zero(inps_adv_paid),
+            inps_var_saldo: f24_schedule.current_year_inps_var_saldo,
+            inps_credit_compensated: f24_schedule.inps_credit_compensated_in_next_year,
             cassa_balance: Money::ZERO,
         },
         SocialSecurityFund::CassaForense
@@ -402,6 +410,7 @@ fn next_prior_cash_social_security_state(
             PriorCashSocialSecurityState {
                 inps_fixed_q4: Money::ZERO,
                 inps_var_saldo: Money::ZERO,
+                inps_credit_compensated: Money::ZERO,
                 cassa_balance: ss_rep.deductible_amount.saturating_sub_zero(curr_min_ded),
             }
         }
@@ -458,6 +467,8 @@ impl TaxProfile {
                         record_gap_warning(prev_y, entry.year, &mut warnings);
                     }
                     running_ledger.scheduled_advances.remove(&entry.year);
+                    running_ledger.carried_tax_credit = Money::ZERO;
+                    running_ledger.carried_inps_credits.clear();
                     auto_next_tax_advance = Money::ZERO;
                     auto_next_inps_advance = Money::ZERO;
                     prior_ss_state = PriorCashSocialSecurityState::default();
@@ -526,9 +537,10 @@ impl TaxProfile {
             year_input.tax_credits.extend(inv_agg.personal_tax_credits);
 
             // Auto-populate cash-principle `deducted_contributions` (Art. 10 c. 1 lett. e TUIR /
-            // Art. 1 c. 64 L. 190/2014) unless the caller supplied an explicit value or override!
+            // Art. 1 c. 64 L. 190/2014 / Risposta AdE n. 400/E/2019) unless the caller supplied
+            // an explicit non-zero value (positive or negative) or override!
             let auto_deducted_contributions = if entry.input.deducted_contributions_override.is_none()
-                && !entry.input.deducted_contributions.is_positive()
+                && entry.input.deducted_contributions.is_zero()
             {
                 let auto_ss = compute_cash_social_security_in_year(
                     self,
@@ -572,13 +584,15 @@ impl TaxProfile {
             );
 
             running_ledger = tax_report.updated_ledger.clone();
+            running_ledger.carried_tax_credit = f24_schedule.uncompensated_tax_credit;
+            running_ledger.carried_inps_credits = f24_schedule.remaining_inps_credits.clone();
             auto_next_tax_advance = tax_report.payment_schedule.next_year_advance_total;
             auto_next_inps_advance = f24_schedule.next_year_inps_variable_advance_total;
             prior_ss_state = next_prior_cash_social_security_state(
                 self,
                 &constants,
                 &tax_report,
-                inps_adv_paid,
+                &f24_schedule,
             );
             auto_vat_credit = vat_report.ending_vat_credit;
             auto_vat_hist_base = vat_report.next_year_historical_advance_base;

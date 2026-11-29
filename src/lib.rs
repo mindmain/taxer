@@ -505,7 +505,7 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        assert_eq!(r_eng.income_tax.format_fixed2(), "447.50");
+        assert_eq!(r_eng.income_tax.format_fixed2(), "448.00");
         assert_eq!(r_eng.social_security_due.format_fixed2(), "3635.00");
         assert_eq!(r_eng.deductible_social_security.format_fixed2(), "3035.00");
         Ok(())
@@ -665,6 +665,7 @@ mod tests {
             crypto_losses: Vec::new(),
             advances_paid: Default::default(),
             scheduled_advances: Default::default(),
+            ..Default::default()
         };
         let fifo = inv.calculate(
             2026,
@@ -2966,9 +2967,9 @@ mod statutory_audit_regression_tests {
 
         // 4. Multi-year `2025..=2027` automatic cash-principle INPS Gestione Separata deduction
         //    (Art. 1 c. 64 L. 190/2014) + `ProvisionalForecastYears` warning on 2027:
-        //    - 2025 (Year 1, €50k -> €39k base -> €10,167.30 GS): €0 paid in 2025 -> `auto_deducted_contributions == €0.00`!
-        //    - 2026 (Year 2, €50k): pays €10,167.30 Saldo 2025 + €8,133.84 (80%) Acconti 2026 = €18,301.14 cash deducted!
-        //    - 2027 (Year 3, €50k): pays €2,033.46 Saldo 2026 + €8,133.84 Acconti 2027 = €10,167.30 steady-state cash deducted!
+        //    - 2025 (Year 1, €50k -> €39k base -> €10,167.30 GS -> €10,167.00 Quadro RR Saldo): €0 paid in 2025 -> `auto_deducted_contributions == €0.00`!
+        //    - 2026 (Year 2, €50k): pays €10,167.00 Saldo 2025 + €8,133.84 (80%) Acconti 2026 = €18,300.84 cash paid!
+        //    - 2027 (Year 3, €50k): pays €2,033.00 Saldo 2026 (€10,167 - €8,134) + €8,133.84 Acconti 2027 = €10,166.84 cash paid!
         let sim_25_27 = gs_forf.calculate_multi_year(
             (2025..=2027)
                 .map(|year| PersonalYearEntry {
@@ -2988,13 +2989,13 @@ mod statutory_audit_regression_tests {
             sim_25_27.years[1]
                 .auto_deducted_contributions
                 .format_fixed2(),
-            "18301.14"
+            "18300.84"
         );
         assert_eq!(
             sim_25_27.years[2]
                 .auto_deducted_contributions
                 .format_fixed2(),
-            "10167.30"
+            "10166.84"
         );
         assert!(matches!(
             sim_25_27.warnings.as_slice(),
@@ -3179,7 +3180,7 @@ mod statutory_audit_regression_tests {
             None,
         )?;
         assert_eq!(fr_sim.years[0].tax_report.gross_revenue, Money::from_euros(10_008));
-        assert_eq!(fr_sim.years[0].tax_report.taxable_income.format_fixed2(), "7806.24");
+        assert_eq!(fr_sim.years[0].tax_report.taxable_income.format_fixed2(), "7806.00");
         assert_eq!(fr_sim.years[0].stamp_duty_paid_in_year, Money::from_euros(6));
         assert_eq!(fr_sim.years[0].auto_deducted_stamp_duty, Money::ZERO);
         assert_eq!(
@@ -3265,6 +3266,138 @@ mod statutory_audit_regression_tests {
             .iter()
             .any(|e| e.due_date == (2028, 2, 29)
                 && e.items.iter().any(|i| i.code == "2524" && i.amount == Money::from_euros(2))));
+        Ok(())
+    }
+
+    #[test]
+    fn quadro_lm_rr_whole_euro_rounding_f24_credit_compensation_and_carryover() -> Result<()> {
+        let owner = ProfileId::new("synth-gs-1")?;
+        let profile = TaxProfile::flat_rate(ActivitySector::OtherActivities)
+            .with_owner(owner.clone())
+            .startup(true)
+            .activity_start_year(2021)
+            .social_security(SocialSecurityFund::InpsSeparate);
+
+        // Synthetic 4-year cycle exercising:
+        // - Year 1 (2022): €40,001 revenue -> LM34 = round(26,800.67) = €26,801, LM39 (5%) = €1,340,
+        //   GS (26.23%) = €7,029.90 -> RR Saldo = €7,030; 2023 GS 80% advance (26.23%) = €5,623.92 ->
+        //   two equal 40% installments of €2,811.96 + €2,811.96 (no 1-cent asymmetry!).
+        // - Year 2 (2023): €4,500 revenue -> LM34 = €3,015, cash INPS paid in 2023 = €7,030 + €5,623.92 = €12,653.92
+        //   -> LM35 = €12,654 -> LM36 = €0 -> LM39 = €0!
+        //   Tax credit `1792` = €1,340 (from 2023 advances); INPS RR due = round(3,015 * 26.23% = 790.83) = €791,
+        //   RR advances = round(5,623.92) = €5,624 -> INPS `PXX (2023)` credit = €4,833!
+        // - Year 3 (2024): €6,000 revenue -> LM34 = €4,020, cash INPS = €0 (paid €628.82 - compensated €628.82 = €0),
+        //   LM39 (5%) = €201, offset by €1,340 carried `LM43` credit -> €1,139 new tax credit!
+        //   On 2025 F24, €201 of `1792` credit offsets `1790/1791` (€201), leaving €938 carried into 2025 `LM43`.
+        // - Year 4 (2025): €65,000 revenue -> LM34 = €43,550, LM39 (5%) = €2,178, minus €938 `LM43` credit
+        //   and €201 advances paid -> `1792` Saldo = €1,039!
+        let sim = profile.calculate_multi_year(
+            vec![
+                PersonalYearEntry {
+                    year: 2022,
+                    input: YearInput {
+                        revenue: Money::from_euros(40_001),
+                        ledger: TaxLedger::for_owner(owner),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                PersonalYearEntry {
+                    year: 2023,
+                    input: YearInput::from_revenue(Money::from_euros(4_500)),
+                    ..Default::default()
+                },
+                PersonalYearEntry {
+                    year: 2024,
+                    input: YearInput::from_revenue(Money::from_euros(6_000)),
+                    ..Default::default()
+                },
+                PersonalYearEntry {
+                    year: 2025,
+                    input: YearInput::from_revenue(Money::from_euros(65_000)),
+                    ..Default::default()
+                },
+            ],
+            None,
+        )?;
+
+        let y22 = &sim.years[0];
+        assert_eq!(y22.tax_report.taxable_income, Money::from_euros(26_801));
+        assert_eq!(y22.tax_report.total_tax, Money::from_euros(1_340));
+        assert_eq!(
+            y22.f24_schedule.current_year_inps_var_saldo,
+            Money::from_euros(7_030)
+        );
+        let pxx_2023_adv: Vec<Money> = y22
+            .f24_schedule
+            .events
+            .iter()
+            .flat_map(|ev| &ev.items)
+            .filter(|it| it.code == "PXX" && it.reference_year == 2023 && it.amount.is_positive())
+            .map(|it| it.amount)
+            .collect();
+        assert_eq!(
+            pxx_2023_adv,
+            vec![Money::from_cents(281_196), Money::from_cents(281_196)]
+        );
+
+        let y23 = &sim.years[1];
+        assert_eq!(y23.tax_report.total_tax, Money::ZERO);
+        assert_eq!(
+            y23.tax_report.payment_schedule.tax_credit,
+            Money::from_euros(1_340)
+        );
+        // 2024 F24 events (inside y23's F24 schedule) must both net to €0.00 via vertical PXX (2023) compensation!
+        assert_eq!(y23.f24_schedule.total_scheduled_payments, Money::ZERO);
+        assert_eq!(
+            y23.f24_schedule.uncompensated_tax_credit,
+            Money::from_euros(1_340)
+        );
+        assert_eq!(
+            y23.f24_schedule.remaining_inps_credits.get(&2023).copied(),
+            Some(Money::from_euros(4_204))
+        );
+
+        let y25 = &sim.years[3];
+        assert_eq!(y25.auto_deducted_contributions, Money::ZERO);
+        assert_eq!(y25.tax_report.total_tax, Money::from_euros(2_178));
+        assert_eq!(
+            y25.tax_report.payment_schedule.prior_credit_applied,
+            Money::from_euros(938)
+        );
+        assert_eq!(
+            y25.tax_report.payment_schedule.advances_paid,
+            Money::from_euros(201)
+        );
+        assert_eq!(
+            y25.tax_report.payment_schedule.balance_due,
+            Money::from_euros(1_039)
+        );
+
+        // Risposta AdE n. 400/E/2019 negative LM35 recapture & ProfileId ledger ownership guard:
+        let neg_lm35 = profile.calculate(
+            2025,
+            &YearInput {
+                revenue: Money::from_euros(10_000),
+                deducted_contributions: Money::from_euros(-500),
+                ledger: sim.final_ledger.clone(),
+                ..Default::default()
+            },
+        )?;
+        // €10,000 * 67% = €6,700; LM36 = €6,700 - (-€500) = €7,200!
+        assert_eq!(neg_lm35.taxable_income, Money::from_euros(7_200));
+
+        let other_profile = TaxProfile::flat_rate(ActivitySector::OtherActivities)
+            .with_owner(ProfileId::new("synth-gs-other")?);
+        let mismatch = other_profile.calculate(
+            2026,
+            &YearInput {
+                revenue: Money::from_euros(10_000),
+                ledger: sim.final_ledger,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(mismatch, Err(TaxError::UnauthorizedProfile { .. })));
         Ok(())
     }
 }

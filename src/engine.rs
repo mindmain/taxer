@@ -440,7 +440,7 @@ impl LossCarryover {
 
 /// Multi-year taxpayer ledger (*Cassetto Fiscale*) holding carry-forward *RT* capital losses
 /// (separate baskets for standard financial instruments vs crypto-assets), confirmed paid advances,
-/// and declaration-forecast next-year advances.
+/// declaration-forecast next-year advances, and uncompensated tax/*INPS* credits carried forward.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TaxLedger {
     /// Optional owner [`ProfileId`] preventing accidental cross-taxpayer ledger reuse.
@@ -457,6 +457,14 @@ pub struct TaxLedger {
     /// Call [`TaxLedger::confirm_scheduled_advance_paid`] once actually paid in F24.
     #[serde(default)]
     pub scheduled_advances: BTreeMap<i32, Money>,
+    /// Uncompensated prior-year income/substitute tax credit carried forward in declaration
+    /// (*Modello Redditi PF Quadro RX -> Quadro LM rigo LM43 / Quadro RN rigo RN36*).
+    #[serde(default)]
+    pub carried_tax_credit: Money,
+    /// Uncompensated *Quadro RR* social-security credits keyed by origin tax year
+    /// (usable in vertical/horizontal F24 compensation retaining their original `reference_year`).
+    #[serde(default)]
+    pub carried_inps_credits: BTreeMap<i32, Money>,
 }
 
 impl TaxLedger {
@@ -469,6 +477,8 @@ impl TaxLedger {
             crypto_losses: Vec::new(),
             advances_paid: BTreeMap::new(),
             scheduled_advances: BTreeMap::new(),
+            carried_tax_credit: Money::ZERO,
+            carried_inps_credits: BTreeMap::new(),
         }
     }
 
@@ -572,6 +582,13 @@ pub struct YearInput {
     /// or inside a multi-year simulation).
     #[serde(default)]
     pub advances_paid_override: Option<Money>,
+    /// Uncompensated prior-year income/substitute tax credit carried forward in declaration
+    /// (*Modello Redditi PF Quadro LM rigo LM43 / Quadro RN rigo RN36*).
+    #[serde(default)]
+    pub prior_tax_credit: Money,
+    /// Optional explicit override for uncompensated prior-year tax credit (`Rigo LM43 / RN36`).
+    #[serde(default)]
+    pub prior_tax_credit_override: Option<Money>,
     /// Optional financial investment items (*RT, Crypto, RM, RL, IVAFE, RW*).
     pub investments: Vec<InvestmentItem>,
     /// Incoming multi-year *Cassetto* ledger.
@@ -597,8 +614,18 @@ impl YearInput {
         self
     }
 
+    /// Explicitly sets the uncompensated prior-year declaration tax credit (*Rigo LM43 / RN36*).
+    #[must_use]
+    pub const fn with_prior_tax_credit(mut self, amount: Money) -> Self {
+        self.prior_tax_credit = amount;
+        self.prior_tax_credit_override = Some(amount);
+        self
+    }
+
     /// Explicitly sets the mandatory social-security contributions paid in cash during the year
-    /// (including `Money::ZERO` to override automatic cash-principle deduction in multi-year runs).
+    /// (including `Money::ZERO` to override automatic cash-principle deduction in multi-year runs,
+    /// or a negative amount under *Risposta AdE n. 400/E/2019* when refunded/compensated prior-year
+    /// *INPS* credits exceed contributions paid in the year).
     #[must_use]
     pub const fn with_deducted_contributions(mut self, amount: Money) -> Self {
         self.deducted_contributions = amount;
@@ -712,11 +739,14 @@ pub struct InvestmentBreakdown {
 pub struct PaymentSchedule {
     /// Total tax liability for the computed year (*imposta totale dovuta*).
     pub tax_due: Money,
+    /// Uncompensated prior-year declaration tax credit applied (*Rigo LM43 / RN36*).
+    #[serde(default)]
+    pub prior_credit_applied: Money,
     /// Advance payments already made for the computed year (*acconti già versati*).
     pub advances_paid: Money,
     /// Remaining balance to pay (*saldo a debito*, `0.00 €` if overpaid).
     pub balance_due: Money,
-    /// Overpayment credit (*credito d'imposta*, `0.00 €` if `tax_due >= advances_paid`).
+    /// Overpayment credit (*credito d'imposta*, `0.00 €` if `tax_due >= prior_credit_applied + advances_paid`).
     pub tax_credit: Money,
     /// Total advance payment forecast for the following tax year (*acconto totale*, whole Euros).
     pub next_year_advance_total: Money,
@@ -822,10 +852,10 @@ pub(crate) fn compute_report(
     let investment_tax =
         investments.rt_tax + investments.crypto_tax + investments.rm_tax + investments.ivafe_tax;
 
-    let effective_deducted_contributions = input
+    let raw_deducted_contributions = input
         .deducted_contributions_override
-        .unwrap_or(input.deducted_contributions)
-        .max_amount(Money::ZERO);
+        .unwrap_or(input.deducted_contributions);
+    let effective_deducted_contributions = raw_deducted_contributions.max_amount(Money::ZERO);
     let capped_pension_deduction = input
         .complementary_pension_contributions
         .max_amount(Money::ZERO)
@@ -927,14 +957,16 @@ pub(crate) fn compute_report(
                 // Concurrent Quadro RC/RL income alongside Quadro LM (Art. 1 c. 75 L. 190/2014):
                 // ordinary deductions and Art. 15/13 credits apply to the ordinary IRPEF basket,
                 // while overall income for threshold checks includes the Forfettario base.
-                let coeff = settings.sector.profitability_coefficient();
-                let gross_fr_base = input
-                    .revenue
-                    .max_amount(Money::ZERO)
-                    .mul_rate(coeff)
-                    .round_cents();
-                let net_fr_base =
-                    gross_fr_base.saturating_sub_zero(effective_deducted_contributions);
+                let pre_detail = compute_flat_rate(
+                    constants.year,
+                    &constants.flat_rate,
+                    &settings,
+                    input.revenue,
+                    raw_deducted_contributions,
+                    exceeds_emp_cap,
+                    Money::ZERO,
+                );
+                let net_fr_base = pre_detail.taxable_base;
                 let rn_gross_inc =
                     (input.additional_income + investments.rl_taxable_income).max_amount(Money::ZERO);
                 let (rn_irpef_opt, art165_credit) = if rn_gross_inc.is_positive() {
@@ -975,15 +1007,10 @@ pub(crate) fn compute_report(
                     (None, Money::ZERO)
                 };
                 let rn_tax = rn_irpef_opt.as_ref().map_or(Money::ZERO, |i| i.net_tax);
-                let detail = compute_flat_rate(
-                    constants.year,
-                    &constants.flat_rate,
-                    &settings,
-                    input.revenue,
-                    effective_deducted_contributions,
-                    exceeds_emp_cap,
-                    rn_tax,
-                );
+                let detail = FlatRateBreakdown {
+                    rl_irpef_tax: rn_tax,
+                    ..pre_detail
+                };
                 let tax = detail.substitute_tax + detail.rl_irpef_tax;
                 (
                     detail.taxable_base,
@@ -1176,17 +1203,31 @@ pub(crate) fn compute_report(
         .get(&constants.year)
         .copied()
         .unwrap_or(Money::ZERO);
-    let total_advances_paid = match input.advances_paid_override {
+    let raw_advances_paid = match input.advances_paid_override {
         Some(explicit) => explicit.max_amount(Money::ZERO),
         None if input.advances_paid.is_positive() => input.advances_paid,
         None => ledger_advance.max_amount(Money::ZERO),
     };
+    let raw_prior_credit = match input.prior_tax_credit_override {
+        Some(explicit) => explicit.max_amount(Money::ZERO),
+        None if input.prior_tax_credit.is_positive() => input.prior_tax_credit,
+        None => updated_ledger.carried_tax_credit.max_amount(Money::ZERO),
+    };
+    // Modello Redditi PF Quadro LM (Art. 1 c. 137 L. 266/2005): Rigo LM43 & Rigo LM45 are whole Euros.
+    let (total_prior_credit, total_advances_paid) = if is_active_flat_rate {
+        (raw_prior_credit.round_euros(), raw_advances_paid.round_euros())
+    } else {
+        (raw_prior_credit, raw_advances_paid)
+    };
+    updated_ledger.carried_tax_credit = Money::ZERO;
+
     let payment_schedule = compute_payment_schedule(
         total_tax,
         lm_substitute_tax,
         rn_irpef_tax,
         investments.ivafe_tax,
         uses_isa_advance_split,
+        total_prior_credit,
         total_advances_paid,
         &constants.advances,
     );
@@ -1231,8 +1272,19 @@ fn compute_flat_rate(
     rn_irpef_tax: Money,
 ) -> FlatRateBreakdown {
     let coeff = settings.sector.profitability_coefficient();
-    let gross_base = revenue.max_amount(Money::ZERO).mul_rate(coeff).round_cents();
-    let taxable_base = gross_base.saturating_sub_zero(deducted_contributions);
+    // Modello Redditi PF Quadro LM (Art. 1, c. 137, L. 266/2005 & Risposta AdE n. 400/E/2019):
+    // - Rigo LM34 (gross profitability base), Rigo LM35 (deducted contributions), Rigo LM36 (net base),
+    //   and Rigo LM39 (substitute tax) are rounded to whole Euros.
+    // - When refunded/compensated prior-year deducted INPS exceeds current-year INPS paid, LM35 is
+    //   negative and increases LM36 without altering LM34 (or Quadro RR pensionable income).
+    let gross_base = revenue.max_amount(Money::ZERO).mul_rate(coeff).round_euros();
+    let ded_rounded = deducted_contributions.round_euros();
+    let effective_lm35 = if ded_rounded.is_negative() {
+        ded_rounded
+    } else {
+        ded_rounded.min_amount(gross_base)
+    };
+    let taxable_base = (gross_base - effective_lm35).max_amount(Money::ZERO);
 
     let startup_applied = is_startup_eligible(year, settings, constants.startup_years);
     let applied_rate = if startup_applied {
@@ -1240,14 +1292,14 @@ fn compute_flat_rate(
     } else {
         constants.ordinary_rate
     };
-    let substitute_tax = taxable_base.mul_rate(applied_rate).round_cents();
+    let substitute_tax = taxable_base.mul_rate(applied_rate).round_euros();
     let sector_cap = effective_sector_cap(constants, settings.sector);
 
     FlatRateBreakdown {
         collected_revenue: revenue,
         profitability_coefficient: coeff,
         gross_profitability_base: gross_base,
-        deducted_contributions,
+        deducted_contributions: effective_lm35,
         taxable_base,
         applied_rate,
         startup_applied,
@@ -1647,6 +1699,7 @@ pub(crate) fn build_single_tax_schedule(
 
     PaymentSchedule {
         tax_due,
+        prior_credit_applied: Money::ZERO,
         advances_paid: clean_advances,
         balance_due,
         tax_credit,
@@ -1658,23 +1711,27 @@ pub(crate) fn build_single_tax_schedule(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_payment_schedule(
     total_tax: Money,
     lm_substitute_tax: Money,
     rn_irpef_tax: Money,
     ivafe_tax: Money,
     uses_isa_advance_split: bool,
+    prior_credit: Money,
     advances_paid: Money,
     constants: &AdvanceConstants,
 ) -> PaymentSchedule {
+    let clean_prior = prior_credit.max_amount(Money::ZERO);
     let clean_advances = advances_paid.max_amount(Money::ZERO);
-    let balance_due = total_tax.saturating_sub_zero(clean_advances);
-    let tax_credit = clean_advances.saturating_sub_zero(total_tax);
+    let total_prepayments = clean_prior + clean_advances;
+    let balance_due = total_tax.saturating_sub_zero(total_prepayments);
+    let tax_credit = total_prepayments.saturating_sub_zero(total_tax);
 
     // Modello Redditi PF (L. 97/1977, D.P.R. 435/2001 art. 17 & D.L. 124/2019 art. 58):
     // - Quadro RT, Crypto RT, and Quadro RM are strictly balance-only.
     // - Quadro LM (Forfettario Rigo LM42), Quadro RN (IRPEF Rigo RN34), and Quadro RW (IVAFE)
-    //   independently test the €51.65 exemption threshold!
+    //   independently test the €51.65 exemption threshold BEFORE Rigo LM43/RN36 prior credits!
     let (lm_adv, lm_first, lm_second) =
         compute_single_tax_advance(lm_substitute_tax, true, constants);
     let (rn_adv, rn_first, rn_second) =
@@ -1688,6 +1745,7 @@ fn compute_payment_schedule(
 
     PaymentSchedule {
         tax_due: total_tax,
+        prior_credit_applied: clean_prior,
         advances_paid: clean_advances,
         balance_due,
         tax_credit,
