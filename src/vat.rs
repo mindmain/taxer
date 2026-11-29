@@ -1,14 +1,16 @@
 //! Invoice classification (*Art. 19-bis1 D.P.R. 633/1972* objective VAT detractability +
-//! *Art. 99, c. 1 TUIR* non-detracted VAT cost capitalization), periodic VAT liquidations
-//! (*Mensile* vs *Trimestrale per opzione* with `25.82 €` `2016..=2023` and `100.00 €` + Dec 16
-//! `2024..=2026` *LIPE* rules, `+1%` quarterly interest, and `88%` Dec 27 *Acconto IVA*), and
-//! unified chronological **Modello F24** payment scheduling across taxes, VAT, and *INPS*.
+//! *Art. 99, c. 1 TUIR* non-detracted VAT cost capitalization), electronic-invoice virtual stamp duty
+//! (*Imposta di bollo sulle fatture elettroniche*, *D.P.R. 642/1972*, *Art. 6 D.M. 17/06/2014*,
+//! *Ris. AdE n. 42/E/2019*, *D.L. 73/2022 art. 3 c. 4*, & *Risposta AdE n. 428/2022*), periodic VAT
+//! liquidations (*Mensile* vs *Trimestrale per opzione* with `25.82 €` `2016..=2023` and `100.00 €` + Dec 16
+//! `2024..=2027` *LIPE* rules, `+1%` quarterly interest, and `88%` Dec 27 *Acconto IVA*), and
+//! unified chronological **Modello F24** payment scheduling across taxes, VAT, stamp duty, and *INPS*.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::constants::{VatConstants, YearConstants, CONSTANTS_2027};
+use crate::constants::{StampDutyScheduleRegime, VatConstants, YearConstants, CONSTANTS_2027};
 use crate::corporate::{BusinessCostItem, CorporateReport, VehicleCategory};
 use crate::engine::{TaxCredit, TaxReport};
 use crate::error::Result;
@@ -126,6 +128,27 @@ pub enum ExpenseCategory {
     NonDeductible,
 }
 
+/// Virtual stamp-duty mode (*Imposta di bollo sulle fatture elettroniche*, *Art. 13, Nota 2-bis,
+/// Tariffa Parte I allegata al D.P.R. 642/1972* & *Art. 6 D.M. 17 giugno 2014*) on an [`ActiveInvoice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StampDutyMode {
+    /// No virtual stamp duty tracked on this invoice (default for backwards compatibility).
+    #[default]
+    None,
+    /// Automatically applies `constants.vat.stamp_duty_amount` (`2.00 €`) when the invoice carries
+    /// `0%` VAT (`VatRate::ZeroExempt`, `VatRate::Custom(Rate::ZERO)`, or `VatPeriodicity::Exempt`)
+    /// per the VAT/stamp-duty alternativity principle (*Art. 6 Tabella allegata al D.P.R. 642/1972*)
+    /// AND `(net_amount + cassa_integrative_amount).abs() > 77.47 €`.
+    ///
+    /// Note: on a VAT-exempt `TD04` credit note exceeding `77.47 €`, stamp duty is still `+2.00 €`
+    /// (`>= 0.00 €`), never negative.
+    Auto,
+    /// Explicit virtual stamp-duty amount (`>= 0.00 €`, e.g. parsed directly from FatturaPA
+    /// `<DatiBollo><ImportoBollo>` or on mixed invoices containing both VAT-taxable lines and
+    /// VAT-exempt/*Art. 15* lines exceeding `77.47 €`).
+    Explicit(Money),
+}
+
 /// Active sales invoice (*fattura emessa*) issued in a calendar `month` (`1..=12`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveInvoice {
@@ -143,6 +166,19 @@ pub struct ActiveInvoice {
     /// Split-payment (*scissione dei pagamenti*, *Art. 17-ter*): VAT is remitted directly by the PA buyer,
     /// so it does not increase the issuer's periodic VAT payable.
     pub split_payment: bool,
+    /// Electronic-invoice virtual stamp duty (*Imposta di bollo*, `2.00 €` above `77.47 €`, *D.P.R. 642/1972*).
+    #[serde(default)]
+    pub stamp_duty: StampDutyMode,
+    /// Whether the stamp duty on this invoice is recharged to the client AND NOT already included inside
+    /// `net_amount`.
+    ///
+    /// Under **Risposta a interpello AdE n. 428 del 12 agosto 2022** (*Art. 22 D.P.R. 642/1972* joint
+    /// liability rather than *Art. 15 D.P.R. 633/1972* advance in the name and on behalf of the client),
+    /// client-recharged stamp duty concurs to taxable `ricavi/compensi` (including the *Forfettario*
+    /// `85k`/`100k` thresholds and ATECO profitability base!). Set to `false` when the issuer absorbs the
+    /// stamp duty out of pocket OR when the caller already included the `2.00 €` line inside `net_amount`.
+    #[serde(default)]
+    pub stamp_duty_recharged_to_client: bool,
 }
 
 impl ActiveInvoice {
@@ -157,6 +193,8 @@ impl ActiveInvoice {
             vat_rate,
             withholding_rate: Rate::ZERO,
             split_payment: false,
+            stamp_duty: StampDutyMode::None,
+            stamp_duty_recharged_to_client: false,
         }
     }
 
@@ -187,6 +225,53 @@ impl ActiveInvoice {
     pub const fn with_split_payment(mut self, split: bool) -> Self {
         self.split_payment = split;
         self
+    }
+
+    /// Enables automatic `2.00 €` virtual stamp-duty evaluation above `77.47 €` on VAT-exempt invoices
+    /// (*D.P.R. 642/1972* & *Art. 6 D.M. 17/06/2014*).
+    ///
+    /// Pass `recharged_to_client = true` when the `2.00 €` bollo is recharged to the client AND is not
+    /// already included in `net_amount` (adds `+2.00 €` to `net_revenue` per *Risposta AdE n. 428/2022*);
+    /// pass `false` when absorbed by the issuer OR when `net_amount` already includes the `2.00 €` recharge.
+    #[must_use]
+    pub const fn with_auto_stamp_duty(mut self, recharged_to_client: bool) -> Self {
+        self.stamp_duty = StampDutyMode::Auto;
+        self.stamp_duty_recharged_to_client = recharged_to_client;
+        self
+    }
+
+    /// Sets an explicit virtual stamp-duty `amount` (`>= 0.00 €`, e.g. from FatturaPA `<DatiBollo>`).
+    ///
+    /// Pass `add_to_revenue = true` only when recharged to the client AND not already included in `net_amount`.
+    #[must_use]
+    pub const fn with_stamp_duty(mut self, amount: Money, add_to_revenue: bool) -> Self {
+        self.stamp_duty = StampDutyMode::Explicit(amount);
+        self.stamp_duty_recharged_to_client = add_to_revenue;
+        self
+    }
+}
+
+/// Evaluates the virtual stamp duty (*Imposta di bollo*, `>= 0.00 €`) accrued on a single [`ActiveInvoice`]
+/// under `constants` (`vat_exempt_regime = true` when `VatPeriodicity::Exempt`, e.g. *Regime Forfettario*).
+#[must_use]
+pub fn evaluate_active_stamp_duty(
+    invoice: &ActiveInvoice,
+    constants: &YearConstants,
+    vat_exempt_regime: bool,
+) -> Money {
+    match invoice.stamp_duty {
+        StampDutyMode::None => Money::ZERO,
+        StampDutyMode::Explicit(amount) => amount.max_amount(Money::ZERO),
+        StampDutyMode::Auto => {
+            let is_vat_free =
+                vat_exempt_regime || invoice.vat_rate.resolve(&constants.vat).is_zero();
+            let doc_base = (invoice.net_amount + invoice.cassa_integrative_amount).abs();
+            if is_vat_free && doc_base > constants.vat.stamp_duty_exemption_threshold {
+                constants.vat.stamp_duty_amount
+            } else {
+                Money::ZERO
+            }
+        }
     }
 }
 
@@ -363,7 +448,8 @@ pub fn evaluate_passive_invoice(
 /// Summary of active & passive invoices aggregated for corporate/partnership or personal engines.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct InvoiceAggregation {
-    /// Total net taxable revenue (`A` / collected fees).
+    /// Total net taxable revenue (`A` / collected fees, including any client-recharged stamp duty
+    /// not already in `net_amount` per *Risposta AdE n. 428 del 12 agosto 2022*).
     pub net_revenue: Money,
     /// Total active VAT collected on non-split-payment invoices.
     pub total_active_vat: Money,
@@ -371,12 +457,45 @@ pub struct InvoiceAggregation {
     pub total_detractable_vat: Money,
     /// Total client withholding taxes suffered (*ritenute d'acconto*).
     pub total_withholding_taxes: Money,
-    /// Total `100%`-deductible ordinary operating costs (`net + non_detracted_vat`).
+    /// Total `100%`-deductible ordinary passive-invoice operating costs (`net + non_detracted_vat`).
     pub deductible_operating_costs: Money,
     /// Mapped [`BusinessCostItem`]s (including capitalized non-detracted VAT per *Art. 99 c. 1 TUIR*).
     pub partially_deductible_costs: Vec<BusinessCostItem>,
     /// Mapped personal `19%` [`TaxCredit`]s (for [`TaxProfile`]).
     pub personal_tax_credits: Vec<TaxCredit>,
+    /// Total virtual stamp duty (*Imposta di bollo*, *D.P.R. 642/1972*) accrued on active invoices.
+    #[serde(default)]
+    pub total_stamp_duty: Money,
+    /// Portion of `total_stamp_duty` recharged to clients and added to `net_revenue` (*Risposta AdE n. 428/2022*).
+    #[serde(default)]
+    pub recharged_stamp_duty: Money,
+    /// Portion of `total_stamp_duty` paid in cash via F24 during the same calendar year (`due_date.0 == year`).
+    ///
+    /// Deductible by cash principle in *Regime Ordinario* (*Art. 54, c. 1 TUIR*) and corporate/partnership
+    /// regimes (*Art. 99, c. 1 TUIR*), whereas **non-deductible** in *Regime Forfettario* (*Art. 1, c. 64,
+    /// L. 190/2014* & *Risposta AdE n. 428/2022*).
+    #[serde(default)]
+    pub stamp_duty_paid_in_year: Money,
+}
+
+/// Periodic or annual electronic-invoice virtual stamp-duty payment (*Imposta di bollo sulle fatture
+/// elettroniche*, *Art. 6, c. 2, D.M. 17 giugno 2014*, *Ris. AdE n. 42/E/2019*, & *D.L. 73/2022 art. 3 c. 4*).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampDutyLiquidation {
+    /// Period label (`"Q1"`..`"Q4"`, or `"Annual"` in `2016..=2018`).
+    pub label: String,
+    /// Official F24 *Sezione Erario* tribute code (`"2521"`..`"2524"` from `2019` per *Ris. AdE n. 42/E/2019*;
+    /// `"2501"` in `2016..=2018` per original *Art. 6 D.M. 17/06/2014*).
+    pub f24_code: String,
+    /// Reference tax year printed on the F24 row (`year`).
+    pub reference_year: i32,
+    /// Statutory F24 payment deadline `(year, month, day)` after applying any cumulative Q1 / Q1+Q2 deferral.
+    pub due_date: (i32, u8, u8),
+    /// Accrued stamp-duty amount (`> 0.00 €`) due for this period.
+    pub accrued_amount: Money,
+    /// `true` when Q1 or Q2 payment was shifted forward under the `250.00 €` (`2020..=2022`) or
+    /// `5,000.00 €` (`2023..=2027`, *Art. 3, c. 4, D.L. 73/2022*) cumulative deferral rule.
+    pub deferred: bool,
 }
 
 /// Single periodic VAT liquidation (*LIPE*: Monthly `M1..=M12` or Quarterly `Q1..=Q4`/Annual).
@@ -404,7 +523,8 @@ pub struct VatPeriodLiquidation {
     pub carried_credit: Money,
 }
 
-/// Complete annual VAT (*IVA*) liquidation & December 27 *Acconto IVA* report.
+/// Complete annual VAT (*IVA*), December 27 *Acconto IVA*, and electronic-invoice virtual stamp-duty
+/// (*Imposta di bollo*) report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VatAnnualReport {
     /// Tax year.
@@ -426,9 +546,23 @@ pub struct VatAnnualReport {
     pub ending_vat_credit: Money,
     /// Historical reference base exported to compute `year + 1`'s `88%` December 27 *Acconto IVA*.
     pub next_year_historical_advance_base: Money,
+    /// Electronic-invoice virtual stamp-duty liquidations (`2521`..`2524` or `2501`), populated even
+    /// when `periodicity == VatPeriodicity::Exempt` (e.g. *Regime Forfettario*).
+    #[serde(default)]
+    pub stamp_duty_liquidations: Vec<StampDutyLiquidation>,
+    /// Total virtual stamp duty accrued on `year`'s active invoices.
+    #[serde(default)]
+    pub total_stamp_duty_accrued: Money,
+    /// Virtual stamp duty paid in cash during calendar `year` (`Q1`..`Q3` in `2019..=2027`).
+    #[serde(default)]
+    pub stamp_duty_paid_in_year: Money,
+    /// Virtual stamp duty accrued in `year` whose statutory F24 deadline falls in `year + 1`
+    /// (`Q4` `2524` due in Jan/Feb of `year + 1`, or annual `2501` in `2016..=2018` due in April of `year + 1`).
+    #[serde(default)]
+    pub stamp_duty_carried_to_next_year: Money,
 }
 
-/// Computes invoice aggregation AND full periodic VAT liquidations for `year` (`2016..=2027`).
+/// Computes invoice aggregation AND full periodic VAT + virtual stamp-duty liquidations for `year` (`2016..=2027`).
 ///
 /// Active and passive credit notes (`TD04`/`TD08`, negative `net_amount` or [`ActiveInvoice::credit_note`] /
 /// [`PassiveInvoice::credit_note`]) reverse taxable revenue/costs, periodic VAT, and withholdings
@@ -456,7 +590,7 @@ pub fn compute_invoices_and_vat(
     ))
 }
 
-/// Computes invoice aggregation AND full periodic VAT liquidations using explicit [`YearConstants`].
+/// Computes invoice aggregation AND full periodic VAT + virtual stamp-duty liquidations using explicit [`YearConstants`].
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn compute_invoices_and_vat_with_constants(
@@ -471,6 +605,7 @@ pub fn compute_invoices_and_vat_with_constants(
 
     let mut monthly_active_vat = [Money::ZERO; 12];
     let mut monthly_detractable_vat = [Money::ZERO; 12];
+    let mut quarterly_stamp_duty = [Money::ZERO; 4];
     let mut agg = InvoiceAggregation::default();
     let mut telephony_net_cost = Money::ZERO;
     // Keyed by `(incurred_abroad, traceable)`:
@@ -489,6 +624,18 @@ pub fn compute_invoices_and_vat_with_constants(
         agg.net_revenue = agg.net_revenue + net;
         agg.total_withholding_taxes =
             agg.total_withholding_taxes + net.mul_rate(inv.withholding_rate).round_cents();
+
+        let bollo = evaluate_active_stamp_duty(inv, constants, vat_exempt);
+        if bollo.is_positive() {
+            quarterly_stamp_duty[idx / 3] = quarterly_stamp_duty[idx / 3] + bollo;
+            agg.total_stamp_duty = agg.total_stamp_duty + bollo;
+            // Risposta AdE n. 428/2022 (Art. 22 D.P.R. 642/1972): client-recharged stamp duty on active
+            // invoices concurs to taxable ricavi/compensi (both in Forfettario and Ordinary/IRES).
+            if inv.stamp_duty_recharged_to_client && !net.is_negative() {
+                agg.recharged_stamp_duty = agg.recharged_stamp_duty + bollo;
+                agg.net_revenue = agg.net_revenue + bollo;
+            }
+        }
 
         if !vat_exempt && !inv.split_payment {
             let vat_base = net + cassa_int;
@@ -638,7 +785,7 @@ pub fn compute_invoices_and_vat_with_constants(
         );
     }
 
-    let vat_report = compute_vat_liquidations(
+    let mut vat_report = compute_vat_liquidations(
         constants.year,
         constants.is_provisional_forecast,
         periodicity,
@@ -648,8 +795,115 @@ pub fn compute_invoices_and_vat_with_constants(
         prior_year_advance_base,
         &constants.vat,
     );
+    let (sd_liquidations, sd_total, sd_in_year, sd_next_year) =
+        compute_stamp_duty_liquidations(constants.year, &quarterly_stamp_duty, &constants.vat);
+    agg.stamp_duty_paid_in_year = sd_in_year;
+    vat_report.stamp_duty_liquidations = sd_liquidations;
+    vat_report.total_stamp_duty_accrued = sd_total;
+    vat_report.stamp_duty_paid_in_year = sd_in_year;
+    vat_report.stamp_duty_carried_to_next_year = sd_next_year;
 
     (agg, vat_report)
+}
+
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Computes electronic-invoice virtual stamp-duty liquidations (*Art. 6, c. 2, D.M. 17 giugno 2014*,
+/// *Risoluzione AdE n. 42/E del 9 febbraio 2019*, *D.M. 4 dicembre 2020*, & *Art. 3, c. 4, D.L. 73/2022*).
+fn compute_stamp_duty_liquidations(
+    year: i32,
+    quarterly_bollo: &[Money; 4],
+    c: &VatConstants,
+) -> (Vec<StampDutyLiquidation>, Money, Money, Money) {
+    let q1 = quarterly_bollo[0];
+    let q2 = quarterly_bollo[1];
+    let q3 = quarterly_bollo[2];
+    let q4 = quarterly_bollo[3];
+    let total = q1 + q2 + q3 + q4;
+    if !total.is_positive() {
+        return (Vec::new(), Money::ZERO, Money::ZERO, Money::ZERO);
+    }
+
+    match c.stamp_duty_schedule_regime {
+        StampDutyScheduleRegime::Annual120Days2501 => {
+            // Original Art. 6 c. 2 D.M. 17/06/2014 (2016..=2018): 120th day of year + 1 (Apr 30, or Apr 29 leap year), code 2501.
+            let apr_day = if is_leap_year(year + 1) { 29 } else { 30 };
+            let liq = StampDutyLiquidation {
+                label: "Annual".to_owned(),
+                f24_code: "2501".to_owned(),
+                reference_year: year,
+                due_date: (year + 1, 4, apr_day),
+                accrued_amount: total,
+                deferred: false,
+            };
+            (vec![liq], total, Money::ZERO, total)
+        }
+        StampDutyScheduleRegime::Quarterly20thDay | StampDutyScheduleRegime::ModernQuarterly => {
+            let (q1_base, q2_base, q3_base, q4_base) = match c.stamp_duty_schedule_regime {
+                StampDutyScheduleRegime::Quarterly20thDay => {
+                    ((year, 4, 20), (year, 7, 20), (year, 10, 20), (year + 1, 1, 20))
+                }
+                _ => {
+                    // D.M. 4 dicembre 2020 + D.L. 73/2022 art. 3 c. 4: Q4 due last day of February (28 or 29).
+                    let feb_last = if is_leap_year(year + 1) { 29 } else { 28 };
+                    (
+                        (year, 5, 31),
+                        (year, 9, 30),
+                        (year, 11, 30),
+                        (year + 1, 2, feb_last),
+                    )
+                }
+            };
+
+            let thr = c.stamp_duty_deferral_threshold;
+            let q1_plus_q2 = q1 + q2;
+            let (q1_due, q1_def) = if q1.is_positive() && q1 <= thr {
+                if q1_plus_q2 <= thr {
+                    (q3_base, true)
+                } else {
+                    (q2_base, true)
+                }
+            } else {
+                (q1_base, false)
+            };
+            let (q2_due, q2_def) = if q2.is_positive() && q1_plus_q2 <= thr {
+                (q3_base, true)
+            } else {
+                (q2_base, false)
+            };
+
+            // Risoluzione AdE n. 42/E del 9 febbraio 2019: dedicated e-invoice F24 codes 2521..2524!
+            let candidates = [
+                ("Q1", "2521", q1, q1_due, q1_def),
+                ("Q2", "2522", q2, q2_due, q2_def),
+                ("Q3", "2523", q3, q3_base, false),
+                ("Q4", "2524", q4, q4_base, false),
+            ];
+            let mut liquidations = Vec::new();
+            let mut paid_in_year = Money::ZERO;
+            let mut paid_next_year = Money::ZERO;
+            for (label, code, amt, due_date, deferred) in candidates {
+                if amt.is_positive() {
+                    if due_date.0 == year {
+                        paid_in_year = paid_in_year + amt;
+                    } else {
+                        paid_next_year = paid_next_year + amt;
+                    }
+                    liquidations.push(StampDutyLiquidation {
+                        label: label.to_owned(),
+                        f24_code: code.to_owned(),
+                        reference_year: year,
+                        due_date,
+                        accrued_amount: amt,
+                        deferred,
+                    });
+                }
+            }
+            (liquidations, total, paid_in_year, paid_next_year)
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -664,17 +918,7 @@ fn compute_vat_liquidations(
     c: &VatConstants,
 ) -> VatAnnualReport {
     if periodicity == VatPeriodicity::Exempt {
-        return VatAnnualReport {
-            year,
-            is_provisional_forecast,
-            periodicity,
-            periods: Vec::new(),
-            december_advance_due: Money::ZERO,
-            december_advance_code: String::new(),
-            total_vat_payments: Money::ZERO,
-            ending_vat_credit: Money::ZERO,
-            next_year_historical_advance_base: Money::ZERO,
-        };
+        return unreachable_exempt_vat(year, is_provisional_forecast);
     }
 
     let raw_adv = prior_year_advance_base
@@ -762,6 +1006,10 @@ fn compute_vat_liquidations(
                 total_vat_payments: total_payments,
                 ending_vat_credit: prev_credit,
                 next_year_historical_advance_base: next_year_hist_base,
+                stamp_duty_liquidations: Vec::new(),
+                total_stamp_duty_accrued: Money::ZERO,
+                stamp_duty_paid_in_year: Money::ZERO,
+                stamp_duty_carried_to_next_year: Money::ZERO,
             }
         }
         VatPeriodicity::QuarterlyByOption => {
@@ -856,6 +1104,10 @@ fn compute_vat_liquidations(
                 total_vat_payments: total_payments,
                 ending_vat_credit: prev_credit,
                 next_year_historical_advance_base: next_year_hist_base,
+                stamp_duty_liquidations: Vec::new(),
+                total_stamp_duty_accrued: Money::ZERO,
+                stamp_duty_paid_in_year: Money::ZERO,
+                stamp_duty_carried_to_next_year: Money::ZERO,
             }
         }
         VatPeriodicity::Exempt => unreachable_exempt_vat(year, is_provisional_forecast),
@@ -873,6 +1125,10 @@ fn unreachable_exempt_vat(year: i32, is_provisional_forecast: bool) -> VatAnnual
         total_vat_payments: Money::ZERO,
         ending_vat_credit: Money::ZERO,
         next_year_historical_advance_base: Money::ZERO,
+        stamp_duty_liquidations: Vec::new(),
+        total_stamp_duty_accrued: Money::ZERO,
+        stamp_duty_paid_in_year: Money::ZERO,
+        stamp_duty_carried_to_next_year: Money::ZERO,
     }
 }
 
@@ -880,10 +1136,61 @@ fn unreachable_exempt_vat(year: i32, is_provisional_forecast: bool) -> VatAnnual
 // Unified Chronological Modello F24 Scheduler (Erario, Regioni & INPS)
 // =============================================================================
 
+fn push_vat_and_stamp_duty_f24(
+    map: &mut BTreeMap<(i32, u8, u8), Vec<F24LineItem>>,
+    vat: Option<&VatAnnualReport>,
+    year: i32,
+) {
+    let Some(v) = vat else {
+        return;
+    };
+    for p in &v.periods {
+        push_f24(
+            map,
+            p.due_date,
+            F24Section::Erario,
+            &p.f24_code,
+            year,
+            format!("VAT periodic/annual liquidation ({})", p.label),
+            p.payment_due,
+        );
+    }
+    if v.december_advance_due.is_positive() {
+        push_f24(
+            map,
+            (year, 12, 27),
+            F24Section::Erario,
+            &v.december_advance_code,
+            year,
+            "VAT December 27 historical advance (88%)",
+            v.december_advance_due,
+        );
+    }
+    for sd in &v.stamp_duty_liquidations {
+        let desc = if sd.deferred {
+            format!(
+                "Electronic-invoice virtual stamp duty ({}, deferred)",
+                sd.label
+            )
+        } else {
+            format!("Electronic-invoice virtual stamp duty ({})", sd.label)
+        };
+        push_f24(
+            map,
+            sd.due_date,
+            F24Section::Erario,
+            &sd.f24_code,
+            sd.reference_year,
+            desc,
+            sd.accrued_amount,
+        );
+    }
+}
+
 /// Section of *Modello F24*.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum F24Section {
-    /// *Sezione Erario* (IRPEF, Forfettario, IRES, IVA, IVAFE, RT/RM/Crypto).
+    /// *Sezione Erario* (IRPEF, Forfettario, IRES, IVA, Bollo `2521..2524`/`2501`, IVAFE, RT/RM/Crypto).
     Erario,
     /// *Sezione Regioni* (IRAP).
     Regioni,
@@ -1017,31 +1324,8 @@ pub fn build_personal_f24_schedule_with_constants(
     let june_date = (next_y, 6, june_day);
     let nov_date = (next_y, 11, 30);
 
-    // 1. Periodic VAT + Dec 27 Acconto IVA (in year Y and Jan/Mar Y+1).
-    if let Some(v) = vat {
-        for p in &v.periods {
-            push_f24(
-                &mut map,
-                p.due_date,
-                F24Section::Erario,
-                &p.f24_code,
-                y,
-                format!("VAT periodic/annual liquidation ({})", p.label),
-                p.payment_due,
-            );
-        }
-        if v.december_advance_due.is_positive() {
-            push_f24(
-                &mut map,
-                (y, 12, 27),
-                F24Section::Erario,
-                &v.december_advance_code,
-                y,
-                "VAT December 27 historical advance (88%)",
-                v.december_advance_due,
-            );
-        }
-    }
+    // 1. Periodic VAT, Dec 27 Acconto IVA, & electronic-invoice virtual stamp duty (2521..2524 / 2501).
+    push_vat_and_stamp_duty_f24(&mut map, vat, y);
 
     // 2. Direct Income Tax, IVAFE & Substitute Capital Gains (June Y+1 Saldo + 1st Adv, Nov Y+1 2nd Adv).
     //    Modello F24 separates Quadro LM (1792/1790/1791) and Quadro RN IRPEF (4001/4033/4034),
@@ -1364,30 +1648,7 @@ pub fn build_corporate_f24_schedule(
     let june_date = (next_y, 6, june_day);
     let nov_date = (next_y, 11, 30);
 
-    if let Some(v) = vat {
-        for p in &v.periods {
-            push_f24(
-                &mut map,
-                p.due_date,
-                F24Section::Erario,
-                &p.f24_code,
-                y,
-                format!("VAT periodic/annual liquidation ({})", p.label),
-                p.payment_due,
-            );
-        }
-        if v.december_advance_due.is_positive() {
-            push_f24(
-                &mut map,
-                (y, 12, 27),
-                F24Section::Erario,
-                &v.december_advance_code,
-                y,
-                "VAT December 27 historical advance (88%)",
-                v.december_advance_due,
-            );
-        }
-    }
+    push_vat_and_stamp_duty_f24(&mut map, vat, y);
 
     // IRES (2003 Saldo, 2001 1st Adv, 2002 2nd/Single Adv)
     push_f24(

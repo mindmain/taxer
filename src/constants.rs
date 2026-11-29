@@ -445,8 +445,30 @@ pub struct CorporateConstants {
     pub cost_deductibility: CostDeductibilityConstants,
 }
 
+/// Statutory payment-calendar regime for electronic-invoice virtual stamp duty
+/// (*Imposta di bollo sulle fatture elettroniche*, *Art. 6 D.M. 17 giugno 2014*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StampDutyScheduleRegime {
+    /// **`2016..=2018`** (original *Art. 6, c. 2, D.M. 17 giugno 2014* before *D.M. 28 dicembre 2018*):
+    /// single annual F24 payment within `120` days of fiscal-year close (`April 30`, or `April 29`
+    /// when `year + 1` is a leap year) using tribute code **`2501`**.
+    Annual120Days2501,
+    /// **`2019..=2020`** (*D.M. 28 dicembre 2018* & *Risoluzione AdE n. 42/E del 9 febbraio 2019*):
+    /// quarterly F24 payments due on the `20th` day following each quarter (`20/04`, `20/07`, `20/10`,
+    /// `20/01` of `year + 1`) using codes **`2521`..`2524`** (with `250.00 €` Q1/Q1+Q2 deferral in `2020`
+    /// per *Art. 26 D.L. 23/2020*).
+    Quarterly20thDay,
+    /// **`2021..=2027`** (*D.M. 4 dicembre 2020* amending *Art. 6, c. 2, D.M. 17 giugno 2014* &
+    /// *Risoluzione AdE n. 42/E/2019*): quarterly F24 payments on `31/05` (`2521`), `30/09` (`2522`),
+    /// `30/11` (`2523`), and the last day of February of `year + 1` (`28/02` or `29/02`, code `2524`),
+    /// with cumulative Q1 -> `30/09` and Q1+Q2 -> `30/11` deferral up to `stamp_duty_deferral_threshold`
+    /// (`250.00 €` in `2021..=2022`; `5,000.00 €` from `2023` per *Art. 3, c. 4, D.L. 73/2022*).
+    ModernQuarterly,
+}
+
 /// Statutory Value-Added Tax (*IVA*, *D.P.R. 633/1972*) rates, objective detractability,
-/// periodic *LIPE* thresholds, and *Acconto IVA* parameters.
+/// periodic *LIPE* thresholds, *Acconto IVA*, and electronic-invoice virtual stamp duty
+/// (*Imposta di bollo sulle fatture elettroniche*, *D.P.R. 642/1972* & *D.M. 17 giugno 2014*).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VatConstants {
     /// Ordinary VAT rate (`22%`).
@@ -481,6 +503,16 @@ pub struct VatConstants {
     /// Prior-year *volume d'affari* cap to opt for quarterly VAT in goods/other sectors
     /// (`700,000 €` in `2016..=2022`; `800,000 €` in `2023..=2026` per *L. 197/2022*).
     pub quarterly_goods_turnover_cap: Money,
+    /// Fixed virtual stamp-duty amount per VAT-exempt electronic invoice above threshold
+    /// (`2.00 €`, *Art. 13, Nota 2-bis, Tariffa Parte I allegata al D.P.R. 642/1972*).
+    pub stamp_duty_amount: Money,
+    /// VAT-exempt invoice ceiling at or below which NO stamp duty applies (`77.47 €` — triggers strictly above `77.47 €`).
+    pub stamp_duty_exemption_threshold: Money,
+    /// Cumulative Q1 / Q1+Q2 stamp-duty deferral ceiling (`0.00 €` in `2016..=2019`; `250.00 €` in `2020..=2022`
+    /// per *Art. 26 D.L. 23/2020* & *D.M. 4/12/2020*; **`5,000.00 €` in `2023..=2027`** per *Art. 3, c. 4, D.L. 73/2022*).
+    pub stamp_duty_deferral_threshold: Money,
+    /// Historical F24 calendar & tribute-code regime for electronic-invoice stamp duty.
+    pub stamp_duty_schedule_regime: StampDutyScheduleRegime,
 }
 
 /// Complete compile-time statutory constant bundle for a single Italian tax year (`2016..=2027`).
@@ -829,7 +861,8 @@ const CORPORATE_ADVANCE_2018_FOR_2019: AdvanceConstants = AdvanceConstants {
     ..ADVANCE_CONSTANTS_2018_FOR_2019
 };
 
-/// VAT (*IVA*) constants for **`2024..=2026`** (`100.00 €` periodic threshold & Dec 16 settlement, `500k`/`800k` caps).
+/// VAT (*IVA*) & electronic-invoice stamp-duty constants for **`2024..=2027`**
+/// (`100.00 €` periodic threshold & Dec 16 settlement, `500k`/`800k` caps, `5,000.00 €` bollo deferral).
 pub const VAT_CONSTANTS_2024_2026: VatConstants = VatConstants {
     standard_rate: Rate::from_percent(22),
     reduced_rate: Rate::from_percent(10),
@@ -845,6 +878,10 @@ pub const VAT_CONSTANTS_2024_2026: VatConstants = VatConstants {
     advance_exemption_threshold: Money::from_cents(10_329),
     quarterly_services_turnover_cap: Money::from_euros(500_000),
     quarterly_goods_turnover_cap: Money::from_euros(800_000),
+    stamp_duty_amount: Money::from_euros(2),
+    stamp_duty_exemption_threshold: Money::from_cents(7_747),
+    stamp_duty_deferral_threshold: Money::from_euros(5_000),
+    stamp_duty_schedule_regime: StampDutyScheduleRegime::ModernQuarterly,
 };
 
 const VAT_CONSTANTS_2023: VatConstants = VatConstants {
@@ -853,10 +890,32 @@ const VAT_CONSTANTS_2023: VatConstants = VatConstants {
     ..VAT_CONSTANTS_2024_2026
 };
 
-const VAT_CONSTANTS_2016_2022: VatConstants = VatConstants {
+/// `2021..=2022`: *D.M. 4 dicembre 2020* modern quarterly calendar (`31/05`, `30/09`, `30/11`, `28/02`)
+/// with **`250.00 €`** Q1 / Q1+Q2 deferral threshold before *D.L. 73/2022* raised it to `5,000.00 €`.
+const VAT_CONSTANTS_2021_2022: VatConstants = VatConstants {
     quarterly_services_turnover_cap: Money::from_euros(400_000),
     quarterly_goods_turnover_cap: Money::from_euros(700_000),
+    stamp_duty_deferral_threshold: Money::from_euros(250),
     ..VAT_CONSTANTS_2023
+};
+
+/// `2020`: `20th`-day quarterly calendar (*D.M. 28/12/2018*) + `250.00 €` deferral (*Art. 26 D.L. 23/2020*).
+const VAT_CONSTANTS_2020: VatConstants = VatConstants {
+    stamp_duty_schedule_regime: StampDutyScheduleRegime::Quarterly20thDay,
+    ..VAT_CONSTANTS_2021_2022
+};
+
+/// `2019`: `20th`-day quarterly calendar (*D.M. 28/12/2018* & *Ris. AdE 42/E/2019*) with `0.00 €` deferral.
+const VAT_CONSTANTS_2019: VatConstants = VatConstants {
+    stamp_duty_deferral_threshold: Money::ZERO,
+    ..VAT_CONSTANTS_2020
+};
+
+/// `2016..=2018`: original *Art. 6 D.M. 17 giugno 2014* single annual F24 `2501` within 120 days of FY close.
+const VAT_CONSTANTS_2016_2018: VatConstants = VatConstants {
+    stamp_duty_deferral_threshold: Money::ZERO,
+    stamp_duty_schedule_regime: StampDutyScheduleRegime::Annual120Days2501,
+    ..VAT_CONSTANTS_2021_2022
 };
 
 // =============================================================================
@@ -1457,7 +1516,7 @@ pub const CONSTANTS_2016: YearConstants = YearConstants {
         director: director_const(3_172, 100_324),
         cost_deductibility: COST_DEDUCTIBILITY_2016_2017,
     },
-    vat: VAT_CONSTANTS_2016_2022,
+    vat: VAT_CONSTANTS_2016_2018,
 };
 
 /// Complete statutory constants for tax year **2017**.
@@ -1477,7 +1536,7 @@ pub const CONSTANTS_2017: YearConstants = YearConstants {
         director: director_const(3_323, 100_324),
         cost_deductibility: COST_DEDUCTIBILITY_2016_2017,
     },
-    vat: VAT_CONSTANTS_2016_2022,
+    vat: VAT_CONSTANTS_2016_2018,
 };
 
 /// Complete statutory constants for tax year **2018**.
@@ -1497,7 +1556,7 @@ pub const CONSTANTS_2018: YearConstants = YearConstants {
         director: director_const(3_423, 101_427),
         cost_deductibility: COST_DEDUCTIBILITY_2018_2024,
     },
-    vat: VAT_CONSTANTS_2016_2022,
+    vat: VAT_CONSTANTS_2016_2018,
 };
 
 /// Complete statutory constants for tax year **2019**.
@@ -1517,7 +1576,7 @@ pub const CONSTANTS_2019: YearConstants = YearConstants {
         director: director_const(3_423, 102_543),
         cost_deductibility: COST_DEDUCTIBILITY_2018_2024,
     },
-    vat: VAT_CONSTANTS_2016_2022,
+    vat: VAT_CONSTANTS_2019,
 };
 
 /// Complete statutory constants for tax year **2020**.
@@ -1537,7 +1596,7 @@ pub const CONSTANTS_2020: YearConstants = YearConstants {
         director: director_const(3_423, 103_055),
         cost_deductibility: COST_DEDUCTIBILITY_2018_2024,
     },
-    vat: VAT_CONSTANTS_2016_2022,
+    vat: VAT_CONSTANTS_2020,
 };
 
 /// Complete statutory constants for tax year **2021**.
@@ -1557,7 +1616,7 @@ pub const CONSTANTS_2021: YearConstants = YearConstants {
         director: director_const(3_423, 103_055),
         cost_deductibility: COST_DEDUCTIBILITY_2018_2024,
     },
-    vat: VAT_CONSTANTS_2016_2022,
+    vat: VAT_CONSTANTS_2021_2022,
 };
 
 /// Complete statutory constants for tax year **2022**.
@@ -1577,7 +1636,7 @@ pub const CONSTANTS_2022: YearConstants = YearConstants {
         director: director_const(3_503, 105_014),
         cost_deductibility: COST_DEDUCTIBILITY_2018_2024,
     },
-    vat: VAT_CONSTANTS_2016_2022,
+    vat: VAT_CONSTANTS_2021_2022,
 };
 
 /// Complete statutory constants for tax year **2023**.
