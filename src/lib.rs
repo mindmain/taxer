@@ -12,9 +12,11 @@
 //!   *IRES* (`27.50%` in 2016 -> `24%` in `2017..=2026`, 2025 *IRES Premiale* `20%`, shell companies),
 //!   *IRAP* `2016..=2026`, *Art. 96* *ROL*, *Art. 84* `80%/100%` loss carryovers, director compensation &
 //!   *Doppia Contribuzione INPS*, and *TUIR* partial cost deductibility (*variazioni in aumento*).
-//! - **Invoices, VAT (*IVA*) & Unified Modello F24 ([`vat`])**: active/passive invoice evaluation
-//!   (*Art. 19-bis1* objective VAT detractability + *Art. 99 c. 1 TUIR* non-detracted VAT cost capitalization),
-//!   monthly & quarterly *LIPE* liquidations (`25.82 €` `2016..=2023` -> `100.00 €` `2024..=2026`), `88%` Dec 27
+//! - **Invoices, VAT (*IVA*), Electronic-Invoice Stamp Duty & Unified Modello F24 ([`vat`])**: active/passive
+//!   invoice & `TD04`/`TD08` credit-note evaluation (*Art. 19-bis1* objective VAT detractability + *Art. 99 c. 1 TUIR*
+//!   non-detracted VAT cost capitalization), electronic-invoice virtual stamp duty (*Imposta di bollo* `2.00 €`
+//!   above `77.47 €`, codes `2521..2524` / `2501`, `250 €` / `5,000 €` cumulative deferral, *Risposta AdE 428/2022*),
+//!   monthly & quarterly *LIPE* liquidations (`25.82 €` `2016..=2023` -> `100.00 €` `2024..=2027`), `88%` Dec 27
 //!   *Acconto IVA*, and complete chronological F24 schedules (`Erario`, `Regioni`, `INPS`).
 //! - **Multi-Year Engine ([`multi_year`])**: runs `2016..=2026` archives or recent `N`-year windows
 //!   (e.g. last 5 years out of 10), propagating ledgers and advances automatically while emitting
@@ -115,12 +117,12 @@ pub mod vat;
 pub use constants::{
     AdvanceConstants, CorporateConstants, CostDeductibilityConstants, DirectorConstants,
     IrapConstants, IresConstants, IrpefCreditConstants, ShellAssetCoefficients,
-    ShellCompanyConstants, VatConstants, YearConstants, CASSA_FORENSE_2027, CONSTANTS_2016,
-    CONSTANTS_2017, CONSTANTS_2018, CONSTANTS_2019, CONSTANTS_2020, CONSTANTS_2021,
-    CONSTANTS_2022, CONSTANTS_2023, CONSTANTS_2024, CONSTANTS_2025, CONSTANTS_2026,
-    CONSTANTS_2027, CORPORATE_ADVANCE_CONSTANTS, CORPORATE_CONSTANTS_2025,
-    CORPORATE_CONSTANTS_2026, CORPORATE_CONSTANTS_2027, ENPAM_2026, LATEST_FINALIZED_YEAR,
-    MAX_FORECAST_YEARS_AHEAD, MAX_SUPPORTED_YEAR, MIN_SUPPORTED_YEAR,
+    ShellCompanyConstants, StampDutyScheduleRegime, VatConstants, YearConstants,
+    CASSA_FORENSE_2027, CONSTANTS_2016, CONSTANTS_2017, CONSTANTS_2018, CONSTANTS_2019,
+    CONSTANTS_2020, CONSTANTS_2021, CONSTANTS_2022, CONSTANTS_2023, CONSTANTS_2024,
+    CONSTANTS_2025, CONSTANTS_2026, CONSTANTS_2027, CORPORATE_ADVANCE_CONSTANTS,
+    CORPORATE_CONSTANTS_2025, CORPORATE_CONSTANTS_2026, CORPORATE_CONSTANTS_2027, ENPAM_2026,
+    LATEST_FINALIZED_YEAR, MAX_FORECAST_YEARS_AHEAD, MAX_SUPPORTED_YEAR, MIN_SUPPORTED_YEAR,
 };
 pub use corporate::{
     BusinessCostItem, CorporateEntityKind, CorporateInput, CorporateLedger, CorporateProfile,
@@ -152,10 +154,10 @@ pub use social_security::{
 pub use vat::{
     build_corporate_f24_schedule, build_personal_f24_schedule,
     build_personal_f24_schedule_with_constants, compute_invoices_and_vat,
-    compute_invoices_and_vat_with_constants, evaluate_passive_invoice, ActiveInvoice,
-    EvaluatedPassiveInvoice, ExpenseCategory, F24LineItem, F24PaymentEvent, F24Schedule,
-    F24Section, InvoiceAggregation, PassiveInvoice, VatAnnualReport, VatPeriodLiquidation,
-    VatPeriodicity, VatRate,
+    compute_invoices_and_vat_with_constants, evaluate_active_stamp_duty, evaluate_passive_invoice,
+    ActiveInvoice, EvaluatedPassiveInvoice, ExpenseCategory, F24LineItem, F24PaymentEvent,
+    F24Schedule, F24Section, InvoiceAggregation, PassiveInvoice, StampDutyLiquidation,
+    StampDutyMode, VatAnnualReport, VatPeriodLiquidation, VatPeriodicity, VatRate,
 };
 
 /// Common trait for any tax profile or custom calculator producing a [`TaxReport`].
@@ -3002,6 +3004,267 @@ mod statutory_audit_regression_tests {
                 ..
             }] if forecast_years.as_slice() == [2027]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn electronic_invoice_stamp_duty_thresholds_deferrals_and_f24_codes() -> Result<()> {
+        // 1. Threshold (> €77.47), VAT alternativity (Art. 6 Tabella D.P.R. 642/1972), explicit bollo, & TD04 credit note:
+        let (agg_mix, vat_mix) = compute_invoices_and_vat(
+            2026,
+            VatPeriodicity::Monthly,
+            &[
+                // €77.47 exact -> exempt (€0.00)
+                ActiveInvoice::new(1, Money::from_cents(7_747), VatRate::ZeroExempt)
+                    .with_auto_stamp_duty(true),
+                // €77.48 -> triggers €2.00 (+€2.00 recharged to revenue)
+                ActiveInvoice::new(1, Money::from_cents(7_748), VatRate::ZeroExempt)
+                    .with_auto_stamp_duty(true),
+                // Standard 22% VAT invoice -> Auto triggers €0.00 (VAT/bollo alternativity)
+                ActiveInvoice::new(2, Money::from_euros(1_000), VatRate::Standard22)
+                    .with_auto_stamp_duty(true),
+                // Mixed VAT + Art. 15 exempt line -> Explicit €2.00 (already in net_amount: add_to_revenue = false)
+                ActiveInvoice::new(5, Money::from_euros(500), VatRate::Standard22)
+                    .with_stamp_duty(Money::from_euros(2), false),
+                // TD04 VAT-exempt credit note > €77.47 -> still owes +€2.00 stamp duty, never negative, and no +€2 revenue!
+                ActiveInvoice::credit_note(10, Money::from_euros(200), VatRate::ZeroExempt)
+                    .with_auto_stamp_duty(true),
+            ],
+            &[],
+            Money::ZERO,
+            Money::ZERO,
+        )?;
+        assert_eq!(agg_mix.total_stamp_duty, Money::from_euros(6));
+        assert_eq!(agg_mix.recharged_stamp_duty, Money::from_euros(2));
+        // Net revenue = 77.47 + 77.48 + 2.00 (recharged) + 1000.00 + 500.00 - 200.00 = 1456.95
+        assert_eq!(agg_mix.net_revenue.format_fixed2(), "1456.95");
+        assert_eq!(vat_mix.total_stamp_duty_accrued, Money::from_euros(6));
+        assert_eq!(vat_mix.stamp_duty_paid_in_year, Money::from_euros(4));
+        assert_eq!(vat_mix.stamp_duty_carried_to_next_year, Money::from_euros(2));
+        // Q1 (€2, code 2521) + Q2 (€2, code 2522) <= €5,000 -> both deferred to Nov 30, 2026; Q4 (€2, code 2524) -> Feb 28, 2027!
+        assert_eq!(vat_mix.stamp_duty_liquidations.len(), 3);
+        assert_eq!(vat_mix.stamp_duty_liquidations[0].f24_code, "2521");
+        assert_eq!(vat_mix.stamp_duty_liquidations[0].due_date, (2026, 11, 30));
+        assert!(vat_mix.stamp_duty_liquidations[0].deferred);
+        assert_eq!(vat_mix.stamp_duty_liquidations[1].f24_code, "2522");
+        assert_eq!(vat_mix.stamp_duty_liquidations[1].due_date, (2026, 11, 30));
+        assert!(vat_mix.stamp_duty_liquidations[1].deferred);
+        assert_eq!(vat_mix.stamp_duty_liquidations[2].f24_code, "2524");
+        assert_eq!(vat_mix.stamp_duty_liquidations[2].due_date, (2027, 2, 28));
+        assert!(!vat_mix.stamp_duty_liquidations[2].deferred);
+
+        // 2. Historical regimes:
+        //    - 2018: single annual 2501 within 120 days -> (2019, 4, 30)
+        //    - 2019: 20th-day quarterly without deferral -> Q1 2521 on (2019, 4, 20)
+        //    - 2021: €250 deferral cap -> Q1 €200 + Q2 €100 = €300 > €250 -> both paid on (2021, 9, 30)
+        //    - 2026 > €5,000 Q1: Q1 €5,002 paid (2026, 5, 31), Q2 €100 paid (2026, 9, 30)
+        //    - 2027 Q4: 2028 is a leap year -> Q4 2524 due (2028, 2, 29)!
+        let (_, vat_2018) = compute_invoices_and_vat(
+            2018,
+            VatPeriodicity::Exempt,
+            &[ActiveInvoice::new(3, Money::from_euros(500), VatRate::ZeroExempt).with_auto_stamp_duty(false)],
+            &[],
+            Money::ZERO,
+            Money::ZERO,
+        )?;
+        assert_eq!(vat_2018.stamp_duty_liquidations[0].f24_code, "2501");
+        assert_eq!(vat_2018.stamp_duty_liquidations[0].due_date, (2019, 4, 30));
+        assert_eq!(vat_2018.stamp_duty_paid_in_year, Money::ZERO);
+        assert_eq!(vat_2018.stamp_duty_carried_to_next_year, Money::from_euros(2));
+
+        let (_, vat_2019) = compute_invoices_and_vat(
+            2019,
+            VatPeriodicity::Exempt,
+            &[ActiveInvoice::new(2, Money::from_euros(500), VatRate::ZeroExempt).with_auto_stamp_duty(false)],
+            &[],
+            Money::ZERO,
+            Money::ZERO,
+        )?;
+        assert_eq!(vat_2019.stamp_duty_liquidations[0].f24_code, "2521");
+        assert_eq!(vat_2019.stamp_duty_liquidations[0].due_date, (2019, 4, 20));
+
+        let (_, vat_2021) = compute_invoices_and_vat(
+            2021,
+            VatPeriodicity::Exempt,
+            &[
+                ActiveInvoice::new(2, Money::from_euros(500), VatRate::ZeroExempt)
+                    .with_stamp_duty(Money::from_euros(200), false),
+                ActiveInvoice::new(5, Money::from_euros(500), VatRate::ZeroExempt)
+                    .with_stamp_duty(Money::from_euros(100), false),
+            ],
+            &[],
+            Money::ZERO,
+            Money::ZERO,
+        )?;
+        assert_eq!(vat_2021.stamp_duty_liquidations[0].due_date, (2021, 9, 30));
+        assert!(vat_2021.stamp_duty_liquidations[0].deferred);
+        assert_eq!(vat_2021.stamp_duty_liquidations[1].due_date, (2021, 9, 30));
+        assert!(!vat_2021.stamp_duty_liquidations[1].deferred);
+
+        let (_, vat_over_5k) = compute_invoices_and_vat(
+            2026,
+            VatPeriodicity::Exempt,
+            &[
+                ActiveInvoice::new(2, Money::from_euros(10_000), VatRate::ZeroExempt)
+                    .with_stamp_duty(Money::from_euros(5_002), false),
+                ActiveInvoice::new(5, Money::from_euros(1_000), VatRate::ZeroExempt)
+                    .with_stamp_duty(Money::from_euros(100), false),
+            ],
+            &[],
+            Money::ZERO,
+            Money::ZERO,
+        )?;
+        assert_eq!(vat_over_5k.stamp_duty_liquidations[0].due_date, (2026, 5, 31));
+        assert_eq!(vat_over_5k.stamp_duty_liquidations[1].due_date, (2026, 9, 30));
+
+        let (_, vat_2027_leap) = compute_invoices_and_vat(
+            2027,
+            VatPeriodicity::Exempt,
+            &[ActiveInvoice::new(12, Money::from_euros(500), VatRate::ZeroExempt).with_auto_stamp_duty(false)],
+            &[],
+            Money::ZERO,
+            Money::ZERO,
+        )?;
+        assert_eq!(vat_2027_leap.stamp_duty_liquidations[0].f24_code, "2524");
+        assert_eq!(vat_2027_leap.stamp_duty_liquidations[0].due_date, (2028, 2, 29));
+        Ok(())
+    }
+
+    #[test]
+    fn stamp_duty_forfettario_non_deductibility_vs_ordinary_and_corporate_cash_deductibility() -> Result<()> {
+        let four_quarterly_invoices = |recharged: bool| {
+            vec![
+                ActiveInvoice::new(2, Money::from_euros(2_500), VatRate::ZeroExempt)
+                    .with_auto_stamp_duty(recharged),
+                ActiveInvoice::new(5, Money::from_euros(2_500), VatRate::ZeroExempt)
+                    .with_auto_stamp_duty(recharged),
+                ActiveInvoice::new(8, Money::from_euros(2_500), VatRate::ZeroExempt)
+                    .with_auto_stamp_duty(recharged),
+                ActiveInvoice::new(11, Money::from_euros(2_500), VatRate::ZeroExempt)
+                    .with_auto_stamp_duty(recharged),
+            ]
+        };
+
+        // 1. Regime Forfettario (Art. 1 c. 64 L. 190/2014 & Risposta AdE n. 428/2022):
+        //    - Recharged bollo (`+€8.00` across 4 invoices) enters `gross_revenue` (€10,008.00) and
+        //      is taxed on `78%` (€7,806.24 base),
+        //    - Paid bollo (€6.00 in 2026; €2.00 Q4-2026 + €6.00 Q1..Q3-2027 = €8.00 in 2027) is NEVER
+        //      deducted analytically (`auto_deducted_stamp_duty == €0.00`), not even against concurrent
+        //      €20,000 Quadro RC employment income!
+        //    - F24 schedule emits `2521`, `2522`, `2523` on Nov 30 and `2524` on Feb 28/29.
+        let fr_profile = TaxProfile::flat_rate(ActivitySector::Professional);
+        let fr_sim = fr_profile.calculate_multi_year(
+            vec![
+                PersonalYearEntry {
+                    year: 2026,
+                    input: YearInput {
+                        additional_income: Money::from_euros(20_000),
+                        ..Default::default()
+                    },
+                    vat_periodicity: VatPeriodicity::Exempt,
+                    active_invoices: four_quarterly_invoices(true),
+                    ..Default::default()
+                },
+                PersonalYearEntry {
+                    year: 2027,
+                    input: YearInput {
+                        additional_income: Money::from_euros(20_000),
+                        ..Default::default()
+                    },
+                    vat_periodicity: VatPeriodicity::Exempt,
+                    active_invoices: four_quarterly_invoices(true),
+                    ..Default::default()
+                },
+            ],
+            None,
+        )?;
+        assert_eq!(fr_sim.years[0].tax_report.gross_revenue, Money::from_euros(10_008));
+        assert_eq!(fr_sim.years[0].tax_report.taxable_income.format_fixed2(), "7806.24");
+        assert_eq!(fr_sim.years[0].stamp_duty_paid_in_year, Money::from_euros(6));
+        assert_eq!(fr_sim.years[0].auto_deducted_stamp_duty, Money::ZERO);
+        assert_eq!(
+            fr_sim.years[0]
+                .tax_report
+                .ordinary_irpef
+                .as_ref()
+                .map(|rn| rn.total_deductions),
+            Some(Money::ZERO)
+        );
+        assert_eq!(fr_sim.years[1].stamp_duty_paid_in_year, Money::from_euros(8));
+        assert_eq!(fr_sim.years[1].auto_deducted_stamp_duty, Money::ZERO);
+        let nov_30_2026 = fr_sim.years[0]
+            .f24_schedule
+            .events
+            .iter()
+            .find(|e| e.due_date == (2026, 11, 30));
+        assert!(nov_30_2026.is_some_and(|ev| {
+            ev.items.iter().any(|i| i.code == "2521" && i.amount == Money::from_euros(2))
+                && ev.items.iter().any(|i| i.code == "2522" && i.amount == Money::from_euros(2))
+                && ev.items.iter().any(|i| i.code == "2523" && i.amount == Money::from_euros(2))
+        }));
+        assert!(fr_sim.years[0]
+            .f24_schedule
+            .events
+            .iter()
+            .any(|e| e.due_date == (2027, 2, 28)
+                && e.items.iter().any(|i| i.code == "2524" && i.amount == Money::from_euros(2))));
+
+        // 2. Regime Ordinario IRPEF (Art. 54 c. 1 & Art. 99 c. 1 TUIR):
+        //    When issuer absorbs €8/yr bollo (`recharged = false`) on €10,000 VAT-exempt fees:
+        //    - 2026: deducts €6.00 paid in 2026 -> taxable_income = €9,994.00
+        //    - 2027: deducts €2.00 (Q4 2026 paid Feb 28, 2027) + €6.00 (Q1..Q3 2027) = €8.00 -> taxable_income = €9,992.00
+        let ord_sim = TaxProfile::ordinary().calculate_multi_year(
+            vec![
+                PersonalYearEntry {
+                    year: 2026,
+                    vat_periodicity: VatPeriodicity::Exempt,
+                    active_invoices: four_quarterly_invoices(false),
+                    ..Default::default()
+                },
+                PersonalYearEntry {
+                    year: 2027,
+                    vat_periodicity: VatPeriodicity::Exempt,
+                    active_invoices: four_quarterly_invoices(false),
+                    ..Default::default()
+                },
+            ],
+            None,
+        )?;
+        assert_eq!(ord_sim.years[0].auto_deducted_stamp_duty, Money::from_euros(6));
+        assert_eq!(ord_sim.years[0].tax_report.taxable_income, Money::from_euros(9_994));
+        assert_eq!(ord_sim.years[1].auto_deducted_stamp_duty, Money::from_euros(8));
+        assert_eq!(ord_sim.years[1].tax_report.taxable_income, Money::from_euros(9_992));
+
+        // 3. Corporate S.r.l. (Art. 99, c. 1 TUIR) + corporate F24 schedule:
+        let srl = CorporateProfile::srl()
+            .add_shareholder(Shareholder::individual("Founder", Rate::ONE_HUNDRED_PERCENT));
+        let corp_sim = srl.calculate_multi_year(
+            vec![
+                CorporateYearEntry {
+                    year: 2026,
+                    vat_periodicity: VatPeriodicity::Exempt,
+                    active_invoices: four_quarterly_invoices(false),
+                    ..Default::default()
+                },
+                CorporateYearEntry {
+                    year: 2027,
+                    vat_periodicity: VatPeriodicity::Exempt,
+                    active_invoices: four_quarterly_invoices(false),
+                    ..Default::default()
+                },
+            ],
+            None,
+        )?;
+        assert_eq!(corp_sim.years[0].stamp_duty_paid_in_year, Money::from_euros(6));
+        assert_eq!(corp_sim.years[0].corporate_report.ires.taxable_base, Money::from_euros(9_994));
+        assert_eq!(corp_sim.years[1].stamp_duty_paid_in_year, Money::from_euros(8));
+        assert_eq!(corp_sim.years[1].corporate_report.ires.taxable_base, Money::from_euros(9_992));
+        assert!(corp_sim.years[1]
+            .f24_schedule
+            .events
+            .iter()
+            .any(|e| e.due_date == (2028, 2, 29)
+                && e.items.iter().any(|i| i.code == "2524" && i.amount == Money::from_euros(2))));
         Ok(())
     }
 }
