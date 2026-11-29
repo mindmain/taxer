@@ -1,15 +1,18 @@
-//! Multi-year historical tax simulation (`2016..=2026`), sliding recent-year windows
-//! (e.g. evaluating the last 5 years out of 10 years of invoices), automatic propagation
-//! of *Cassetto* ledgers, *Saldo e Acconto* advances, *IVA* credits/*Acconto IVA*, and *INPS*
-//! advances, plus structured **gap warnings** whenever an intermediate year is missing.
+//! Multi-year historical & `+1` forecast tax simulation (`2016..=2027`), sliding recent-year
+//! windows (e.g. evaluating the last 5 years out of 10 years of invoices), automatic propagation
+//! of *Cassetto* ledgers, *Saldo e Acconto* advances, *IVA* credits/*Acconto IVA*, *INPS* advances,
+//! and cash-principle mandatory social-security deductions (*Art. 10, c. 1, lett. e TUIR* &
+//! *Art. 1, c. 64, L. 190/2014*), plus structured **gap** and **provisional forecast** warnings.
 
 use serde::{Deserialize, Serialize};
 
+use crate::constants::{YearConstants, LATEST_FINALIZED_YEAR};
 use crate::corporate::{CorporateInput, CorporateLedger, CorporateProfile, CorporateReport};
 use crate::engine::{TaxLedger, TaxReport, YearInput};
 use crate::error::Result;
 use crate::money::Money;
-use crate::profile::TaxProfile;
+use crate::profile::{SocialSecurityFund, TaxProfile, TaxRegime};
+use crate::social_security::compute_social_security;
 use crate::vat::{
     build_corporate_f24_schedule, build_personal_f24_schedule, compute_invoices_and_vat,
     ActiveInvoice, F24Schedule, PassiveInvoice, VatAnnualReport, VatPeriodicity,
@@ -48,21 +51,33 @@ pub enum SimulationWarning {
         /// Human-readable note on *Saldo e Acconto* convergence.
         message: String,
     },
+
+    /// One or more simulated years exceed [`LATEST_FINALIZED_YEAR`] (e.g. `2027` `+1` forecast year)
+    /// and therefore combine already-enacted multi-year statutory rules with provisional pre-ISTAT
+    /// social-security ceilings from [`LATEST_FINALIZED_YEAR`].
+    ProvisionalForecastYears {
+        /// Simulated calendar year(s) using provisional `+1` forecast constants.
+        forecast_years: Vec<i32>,
+        /// Latest finalized statutory baseline year (`2026`).
+        baseline_statutory_year: i32,
+        /// Human-readable explanation for UI display.
+        message: String,
+    },
 }
 
 /// Single year input inside a personal/freelance multi-year run (supports direct [`YearInput`]
-/// fields, raw [`ActiveInvoice`] / [`PassiveInvoice`] lists, or both).
+/// fields, raw [`ActiveInvoice`] / [`PassiveInvoice`] lists incl. `TD04`/`TD08` credit notes, or both).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct PersonalYearEntry {
-    /// Calendar tax year (`2016..=2026`).
+    /// Calendar tax year (`2016..=2027`; `2028+` returns [`crate::error::TaxError::UnsupportedYear`]).
     pub year: i32,
     /// Base annual input (any invoices below are added on top of `input`).
     pub input: YearInput,
     /// Optional VAT periodicity (`Exempt`, `Monthly`, or `QuarterlyByOption`).
     pub vat_periodicity: VatPeriodicity,
-    /// Optional active sales invoices issued/collected in `year`.
+    /// Optional active sales invoices & credit notes (`TD04`/`TD08`) issued/collected in `year`.
     pub active_invoices: Vec<ActiveInvoice>,
-    /// Optional passive purchase invoices/receipts in `year`.
+    /// Optional passive purchase invoices/receipts & supplier credit notes in `year`.
     pub passive_invoices: Vec<PassiveInvoice>,
     /// Optional explicit *Quadro RR* variable *INPS* advances paid in `year` (auto-propagated
     /// from `year - 1` when `None` and `year - 1` is consecutive).
@@ -74,6 +89,11 @@ pub struct PersonalYearEntry {
 pub struct PersonalYearOutcome {
     /// Calendar tax year.
     pub year: i32,
+    /// Mandatory social-security contributions automatically deducted by cash principle in `year`
+    /// (*Art. 10, c. 1, lett. e TUIR* & *Art. 1, c. 64, L. 190/2014*; `0.00 €` when caller supplied
+    /// an explicit `deducted_contributions` value).
+    #[serde(default)]
+    pub auto_deducted_contributions: Money,
     /// Personal income, investment, and social-security report.
     pub tax_report: TaxReport,
     /// Periodic & annual VAT report (`VatPeriodicity::Exempt` when not applicable).
@@ -174,18 +194,222 @@ fn record_gap_warning(prev_year: i32, curr_year: i32, warnings: &mut Vec<Simulat
     });
 }
 
+fn record_forecast_warning(forecast_years: Vec<i32>, warnings: &mut Vec<SimulationWarning>) {
+    if forecast_years.is_empty() {
+        return;
+    }
+    warnings.push(SimulationWarning::ProvisionalForecastYears {
+        forecast_years: forecast_years.clone(),
+        baseline_statutory_year: LATEST_FINALIZED_YEAR,
+        message: format!(
+            "Forecast tax year(s) {forecast_years:?} exceed finalized statutory year {LATEST_FINALIZED_YEAR}: \
+             enacted multi-year laws are applied alongside provisional {LATEST_FINALIZED_YEAR} pre-ISTAT social-security thresholds."
+        ),
+    });
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PriorCashSocialSecurityState {
+    /// Q4 of `Y - 1` Artisan/Merchant fixed minimum paid on Feb 16 of `Y`.
+    inps_fixed_q4: Money,
+    /// `Y - 1` variable IVS or Gestione Separata balance (*Saldo*) paid on June 30 of `Y`.
+    inps_var_saldo: Money,
+    /// `Y - 1` professional *Cassa* autoliquidazione balance above minimum paid during `Y`.
+    cassa_balance: Money,
+}
+
+/// Computes mandatory social-security contributions actually paid in cash during calendar year `Y`
+/// (*Art. 10, c. 1, lett. e TUIR* & *Art. 1, c. 64, L. 190/2014*) on a non-circular pensionable base.
+fn compute_cash_social_security_in_year(
+    profile: &TaxProfile,
+    constants: &YearConstants,
+    year_input: &YearInput,
+    is_consecutive: bool,
+    prior_ss: PriorCashSocialSecurityState,
+    inps_adv_paid: Money,
+) -> Money {
+    let Some(ss_cfg) = profile.social_security else {
+        return Money::ZERO;
+    };
+    if ss_cfg.fund == SocialSecurityFund::ComplementaryPension {
+        return Money::ZERO;
+    }
+
+    let (default_base, is_active_fr) = match profile.regime {
+        TaxRegime::FlatRate(settings) => {
+            let immediate_exit = constants
+                .flat_rate
+                .immediate_exit_cap
+                .is_some_and(|cap| year_input.revenue > cap);
+            if immediate_exit {
+                (
+                    (year_input.revenue + year_input.additional_income)
+                        .saturating_sub_zero(year_input.deductions),
+                    false,
+                )
+            } else {
+                (
+                    year_input
+                        .revenue
+                        .max_amount(Money::ZERO)
+                        .mul_rate(settings.sector.profitability_coefficient())
+                        .round_cents(),
+                    true,
+                )
+            }
+        }
+        TaxRegime::Ordinary => (
+            (year_input.revenue + year_input.additional_income)
+                .saturating_sub_zero(year_input.deductions),
+            false,
+        ),
+        TaxRegime::InvestmentOnly => (Money::ZERO, false),
+    };
+    let base = year_input
+        .social_security_base_override
+        .unwrap_or(default_base);
+    let curr_ss = compute_social_security(
+        &constants.social_security,
+        &ss_cfg,
+        base,
+        year_input.revenue,
+        is_active_fr,
+    );
+
+    match ss_cfg.fund {
+        SocialSecurityFund::InpsArtisans | SocialSecurityFund::InpsMerchants => {
+            // Paid in calendar year Y: Q1 (May 16), Q2 (Aug 20), Q3 (Nov 16) of Y +
+            // (if consecutive) Q4 of Y-1 (Feb 16 Y) + Y-1 variable Saldo (Jun 30 Y) + Y variable advances (Jun/Nov Y).
+            let curr_q1_q2_q3: Money = curr_ss
+                .fixed_quarterly_installments
+                .iter()
+                .take(3)
+                .copied()
+                .sum();
+            let from_prev = if is_consecutive {
+                prior_ss.inps_fixed_q4 + prior_ss.inps_var_saldo
+            } else {
+                Money::ZERO
+            };
+            from_prev + curr_q1_q2_q3 + inps_adv_paid
+        }
+        SocialSecurityFund::InpsSeparate => {
+            let from_prev = if is_consecutive {
+                prior_ss.inps_var_saldo
+            } else {
+                Money::ZERO
+            };
+            from_prev + inps_adv_paid
+        }
+        SocialSecurityFund::CassaForense
+        | SocialSecurityFund::Inarcassa
+        | SocialSecurityFund::Enpam
+        | SocialSecurityFund::Cnpadc
+        | SocialSecurityFund::Cipag
+        | SocialSecurityFund::Enpacl
+        | SocialSecurityFund::Enpap
+        | SocialSecurityFund::Enpab => {
+            // Paid in calendar year Y: current-year minimum/Quota A deductible contributions +
+            // (if consecutive) Y-1 autoliquidazione deductible balance above minimum!
+            let min_ss = compute_social_security(
+                &constants.social_security,
+                &ss_cfg,
+                Money::ZERO,
+                year_input.revenue,
+                is_active_fr,
+            );
+            let curr_min_ded = curr_ss.deductible_amount.min_amount(min_ss.deductible_amount);
+            let from_prev = if is_consecutive {
+                prior_ss.cassa_balance
+            } else {
+                Money::ZERO
+            };
+            curr_min_ded + from_prev
+        }
+        SocialSecurityFund::InpsAgriculture
+        | SocialSecurityFund::InpsEmployees
+        | SocialSecurityFund::InpsPublicEmployees
+        | SocialSecurityFund::InpsEntertainment => curr_ss.deductible_amount,
+        SocialSecurityFund::ComplementaryPension => Money::ZERO,
+    }
+}
+
+fn next_prior_cash_social_security_state(
+    profile: &TaxProfile,
+    constants: &YearConstants,
+    tax_report: &TaxReport,
+    inps_adv_paid: Money,
+) -> PriorCashSocialSecurityState {
+    let (Some(ss_cfg), Some(ss_rep)) = (&profile.social_security, &tax_report.social_security)
+    else {
+        return PriorCashSocialSecurityState::default();
+    };
+    let is_active_fr = tax_report
+        .flat_rate
+        .as_ref()
+        .is_some_and(|fr| !fr.immediate_ordinary_exit);
+
+    match ss_cfg.fund {
+        SocialSecurityFund::InpsArtisans | SocialSecurityFund::InpsMerchants => {
+            PriorCashSocialSecurityState {
+                inps_fixed_q4: ss_rep
+                    .fixed_quarterly_installments
+                    .get(3)
+                    .copied()
+                    .unwrap_or(Money::ZERO),
+                inps_var_saldo: ss_rep
+                    .variable_contribution
+                    .saturating_sub_zero(inps_adv_paid),
+                cassa_balance: Money::ZERO,
+            }
+        }
+        SocialSecurityFund::InpsSeparate => PriorCashSocialSecurityState {
+            inps_fixed_q4: Money::ZERO,
+            inps_var_saldo: ss_rep.total_due.saturating_sub_zero(inps_adv_paid),
+            cassa_balance: Money::ZERO,
+        },
+        SocialSecurityFund::CassaForense
+        | SocialSecurityFund::Inarcassa
+        | SocialSecurityFund::Enpam
+        | SocialSecurityFund::Cnpadc
+        | SocialSecurityFund::Cipag
+        | SocialSecurityFund::Enpacl
+        | SocialSecurityFund::Enpap
+        | SocialSecurityFund::Enpab => {
+            let min_ss = compute_social_security(
+                &constants.social_security,
+                ss_cfg,
+                Money::ZERO,
+                tax_report.gross_revenue,
+                is_active_fr,
+            );
+            let curr_min_ded = ss_rep
+                .deductible_amount
+                .min_amount(min_ss.deductible_amount);
+            PriorCashSocialSecurityState {
+                inps_fixed_q4: Money::ZERO,
+                inps_var_saldo: Money::ZERO,
+                cassa_balance: ss_rep.deductible_amount.saturating_sub_zero(curr_min_ded),
+            }
+        }
+        _ => PriorCashSocialSecurityState::default(),
+    }
+}
+
 impl TaxProfile {
-    /// Runs a multi-year simulation across `entries` (`2016..=2026`), optionally slicing to the
+    /// Runs a multi-year simulation across `entries` (`2016..=2027`), optionally slicing to the
     /// most recent `window_last_years` (e.g. `Some(5)` on a 10-year invoice archive).
     ///
     /// Automatically chains *RT*/*Crypto* loss carryovers, historical tax advances, *IVA* credits &
-    /// `88%` Dec 27 *Acconto IVA*, and *INPS* variable advances across consecutive years, while
-    /// emitting a [`SimulationWarning::MissingIntermediateYears`] whenever an intermediate year is missing.
+    /// `88%` Dec 27 *Acconto IVA*, *INPS* variable advances, and cash-principle mandatory social-security
+    /// deductions (*Art. 10, c. 1, lett. e TUIR* & *Art. 1, c. 64, L. 190/2014*) across consecutive years,
+    /// while emitting [`SimulationWarning::MissingIntermediateYears`] on gaps and
+    /// [`SimulationWarning::ProvisionalForecastYears`] when `2027` is included.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::TaxError`] if any analyzed year is outside `2016..=2026` or ledger
-    /// ownership fails.
+    /// Returns [`crate::error::TaxError`] if any analyzed year is outside `2016..=2027` (e.g. `2028+`)
+    /// or ledger ownership fails.
     pub fn calculate_multi_year(
         &self,
         entries: Vec<PersonalYearEntry>,
@@ -195,16 +419,23 @@ impl TaxProfile {
         let selected = slice_and_warn(entries, |e| e.year, window_last_years, &mut warnings);
 
         let mut outcomes = Vec::with_capacity(selected.len());
+        let mut forecast_years = Vec::new();
         let mut running_ledger = selected
             .first()
             .map_or_else(TaxLedger::default, |first| first.input.ledger.clone());
         let mut prev_year_opt: Option<i32> = None;
         let mut auto_next_tax_advance = Money::ZERO;
         let mut auto_next_inps_advance = Money::ZERO;
+        let mut prior_ss_state = PriorCashSocialSecurityState::default();
         let mut auto_vat_credit = Money::ZERO;
         let mut auto_vat_hist_base = Money::ZERO;
 
         for entry in selected {
+            let constants = YearConstants::for_year(entry.year)?;
+            if constants.is_provisional_forecast {
+                forecast_years.push(entry.year);
+            }
+
             let is_consecutive = match prev_year_opt {
                 None => false,
                 Some(prev_y) if entry.year == prev_y + 1 => true,
@@ -215,6 +446,7 @@ impl TaxProfile {
                     running_ledger.scheduled_advances.remove(&entry.year);
                     auto_next_tax_advance = Money::ZERO;
                     auto_next_inps_advance = Money::ZERO;
+                    prior_ss_state = PriorCashSocialSecurityState::default();
                     auto_vat_credit = Money::ZERO;
                     auto_vat_hist_base = Money::ZERO;
                     false
@@ -238,10 +470,40 @@ impl TaxProfile {
                 },
             )?;
 
+            let inps_adv_paid = entry
+                .inps_variable_advances_paid
+                .unwrap_or(if is_consecutive {
+                    auto_next_inps_advance
+                } else {
+                    Money::ZERO
+                })
+                .max_amount(Money::ZERO);
+
             let mut year_input = entry.input.clone();
             year_input.revenue = year_input.revenue + inv_agg.net_revenue;
-            year_input.deductions = year_input.deductions + inv_agg.deductible_operating_costs;
+            year_input.deductions =
+                (year_input.deductions + inv_agg.deductible_operating_costs).max_amount(Money::ZERO);
             year_input.tax_credits.extend(inv_agg.personal_tax_credits);
+
+            // Auto-populate cash-principle `deducted_contributions` (Art. 10 c. 1 lett. e TUIR /
+            // Art. 1 c. 64 L. 190/2014) unless the caller supplied an explicit value or override!
+            let auto_deducted_contributions = if entry.input.deducted_contributions_override.is_none()
+                && !entry.input.deducted_contributions.is_positive()
+            {
+                let auto_ss = compute_cash_social_security_in_year(
+                    self,
+                    &constants,
+                    &year_input,
+                    is_consecutive,
+                    prior_ss_state,
+                    inps_adv_paid,
+                );
+                year_input.deducted_contributions = auto_ss;
+                auto_ss
+            } else {
+                Money::ZERO
+            };
+
             let paid_tax_advances = match entry.input.advances_paid_override {
                 Some(explicit) => explicit.max_amount(Money::ZERO),
                 None if entry.input.advances_paid.is_positive() => entry.input.advances_paid,
@@ -261,12 +523,7 @@ impl TaxProfile {
             year_input.advances_paid_override = Some(total_prepayments);
             year_input.ledger = running_ledger;
 
-            let tax_report = self.calculate(entry.year, &year_input)?;
-            let inps_adv_paid = entry.inps_variable_advances_paid.unwrap_or(if is_consecutive {
-                auto_next_inps_advance
-            } else {
-                Money::ZERO
-            });
+            let tax_report = self.calculate_with_constants(&constants, &year_input)?;
             let f24_schedule = build_personal_f24_schedule(
                 self,
                 &tax_report,
@@ -277,17 +534,26 @@ impl TaxProfile {
             running_ledger = tax_report.updated_ledger.clone();
             auto_next_tax_advance = tax_report.payment_schedule.next_year_advance_total;
             auto_next_inps_advance = f24_schedule.next_year_inps_variable_advance_total;
+            prior_ss_state = next_prior_cash_social_security_state(
+                self,
+                &constants,
+                &tax_report,
+                inps_adv_paid,
+            );
             auto_vat_credit = vat_report.ending_vat_credit;
             auto_vat_hist_base = vat_report.next_year_historical_advance_base;
             prev_year_opt = Some(entry.year);
 
             outcomes.push(PersonalYearOutcome {
                 year: entry.year,
+                auto_deducted_contributions,
                 tax_report,
                 vat_report,
                 f24_schedule,
             });
         }
+
+        record_forecast_warning(forecast_years, &mut warnings);
 
         Ok(PersonalMultiYearReport {
             years: outcomes,
@@ -320,6 +586,7 @@ impl CorporateProfile {
         let selected = slice_and_warn(entries, |e| e.year, window_last_years, &mut warnings);
 
         let mut outcomes = Vec::with_capacity(selected.len());
+        let mut forecast_years = Vec::new();
         let mut running_ledger = selected
             .first()
             .map_or_else(CorporateLedger::default, |first| first.input.ledger.clone());
@@ -331,6 +598,11 @@ impl CorporateProfile {
         let mut auto_vat_hist_base = Money::ZERO;
 
         for entry in selected {
+            let constants = YearConstants::for_year(entry.year)?;
+            if constants.is_provisional_forecast {
+                forecast_years.push(entry.year);
+            }
+
             let is_consecutive = match prev_year_opt {
                 None => false,
                 Some(prev_y) if entry.year == prev_y + 1 => true,
@@ -373,8 +645,9 @@ impl CorporateProfile {
 
             let mut corp_input = entry.input.clone();
             corp_input.revenue = corp_input.revenue + inv_agg.net_revenue;
-            corp_input.deductible_operating_costs =
-                corp_input.deductible_operating_costs + inv_agg.deductible_operating_costs;
+            corp_input.deductible_operating_costs = (corp_input.deductible_operating_costs
+                + inv_agg.deductible_operating_costs)
+                .max_amount(Money::ZERO);
             corp_input
                 .partially_deductible_costs
                 .extend(inv_agg.partially_deductible_costs);
@@ -424,7 +697,7 @@ impl CorporateProfile {
             }
             corp_input.ledger = running_ledger;
 
-            let corporate_report = self.calculate(entry.year, &corp_input)?;
+            let corporate_report = self.calculate_with_constants(&constants, &corp_input)?;
             let f24_schedule = build_corporate_f24_schedule(&corporate_report, Some(&vat_report));
 
             running_ledger = corporate_report.updated_ledger.clone();
@@ -442,6 +715,8 @@ impl CorporateProfile {
                 f24_schedule,
             });
         }
+
+        record_forecast_warning(forecast_years, &mut warnings);
 
         Ok(CorporateMultiYearReport {
             years: outcomes,
