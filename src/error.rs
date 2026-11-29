@@ -46,6 +46,16 @@ pub enum TaxError {
         total: Rate,
     },
 
+    /// An *ATECO* economic-activity code could not be found or lacks a single unambiguous
+    /// *Regime Forfettario* profitability sector (e.g. a mixed top-level section header).
+    #[error("invalid or ambiguous ATECO code {code:?}: {reason}")]
+    InvalidAtecoCode {
+        /// Original raw *ATECO* code supplied by the caller.
+        code: String,
+        /// Explanation of why resolution failed.
+        reason: String,
+    },
+
     /// Requested a built-in tax year whose statutory constants are not bundled.
     #[error("unsupported tax year {year}: built-in constants are available for 2016..=2026")]
     UnsupportedYear {

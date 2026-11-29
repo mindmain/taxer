@@ -58,16 +58,58 @@ pub enum ActivitySector {
     CommerceIntermediaries,
     /// Hospitality and restaurant services (`40%`).
     HospitalityAndRestaurants,
-    /// Professional, scientific, technical, IT, consulting, and healthcare activities (`78%`).
+    /// Professional, scientific, technical, legal/accounting, healthcare, education, financial,
+    /// and insurance activities (`78%`, *Gruppo 8 Allegato 4 L. 190/2014*: divisions `64–66`,
+    /// `69–75`, `85`, `86–88`; note that software/ICT divisions `58–63` belong to
+    /// [`Self::OtherActivities`] at `67%`).
     #[default]
     Professional,
-    /// Other economic and craft/service activities (`67%`).
+    /// Other economic activities (`67%`, *Gruppo 9 Allegato 4 L. 190/2014*: including ICT/software
+    /// divisions `58–63`, non-food manufacturing, crafts, transport, and personal services).
     OtherActivities,
     /// Explicit custom profitability coefficient.
     Custom(Rate),
 }
 
 impl ActivitySector {
+    /// Official Italian statutory group title (*Allegato 4 L. 190/2014* / *Allegato 2 L. 145/2018*).
+    #[must_use]
+    pub const fn title_it(self) -> &'static str {
+        match self {
+            Self::FoodIndustry => "Industrie alimentari e delle bevande",
+            Self::WholesaleAndRetail => "Commercio all'ingrosso e al dettaglio",
+            Self::StreetVendingFood => "Commercio ambulante di prodotti alimentari e bevande",
+            Self::StreetVendingOther => "Commercio ambulante di altri prodotti",
+            Self::ConstructionAndRealEstate => "Costruzioni e attività immobiliari",
+            Self::CommerceIntermediaries => "Intermediari del commercio",
+            Self::HospitalityAndRestaurants => "Attività dei servizi di alloggio e di ristorazione",
+            Self::Professional => {
+                "Attività professionali, scientifiche, tecniche, sanitarie, di istruzione, servizi finanziari ed assicurativi"
+            }
+            Self::OtherActivities => "Altre attività economiche",
+            Self::Custom(_) => "Coefficiente personalizzato",
+        }
+    }
+
+    /// English statutory group title.
+    #[must_use]
+    pub const fn title_en(self) -> &'static str {
+        match self {
+            Self::FoodIndustry => "Food and beverage manufacturing",
+            Self::WholesaleAndRetail => "Wholesale and retail trade",
+            Self::StreetVendingFood => "Street vending of food and beverages",
+            Self::StreetVendingOther => "Street vending of non-food goods",
+            Self::ConstructionAndRealEstate => "Construction and real-estate activities",
+            Self::CommerceIntermediaries => "Trade intermediaries and commercial agents",
+            Self::HospitalityAndRestaurants => "Hospitality and restaurant services",
+            Self::Professional => {
+                "Professional, scientific, technical, healthcare, education, financial, and insurance activities"
+            }
+            Self::OtherActivities => "Other economic activities (including ICT/software 58-63)",
+            Self::Custom(_) => "Custom profitability coefficient",
+        }
+    }
+
     /// Returns the statutory profitability coefficient associated with this sector.
     #[must_use]
     pub const fn profitability_coefficient(self) -> Rate {
@@ -83,6 +125,21 @@ impl ActivitySector {
             Self::OtherActivities => COEFF_OTHER_ACTIVITIES,
             Self::Custom(rate) => rate,
         }
+    }
+
+    /// Returns the statutory *Regime Forfettario* annual revenue cap for this sector in `year`
+    /// (`25,000 € .. 50,000 €` in `2016..=2018`, `65,000 €` in `2019..=2022`, `85,000 €` in `2023+`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaxError::UnsupportedYear`] if `year` is outside the supported statutory horizon.
+    pub fn revenue_cap_for_year(self, year: i32) -> Result<Money> {
+        let c = YearConstants::for_year(year)?;
+        let cap = match (c.flat_rate.sector_revenue_caps, self.sector_index()) {
+            (Some(caps), Some(idx)) => caps[idx],
+            _ => c.flat_rate.revenue_cap,
+        };
+        Ok(cap)
     }
 
     /// Index into `FlatRateConstants::sector_revenue_caps` (`0..=8`) for `2016..=2018` ATECO caps.
@@ -268,6 +325,29 @@ impl TaxProfile {
             social_security: None,
             isa_subject: true,
         }
+    }
+
+    /// Creates a flat-rate (*Regime Forfettario*) profile by resolving an official **ATECO** code
+    /// (dotted `"62.01.00"` / `"62.10.00"` or undotted `"620100"` / `"621000"`), preferring the
+    /// latest `ATECO 2025` edition and falling back across `ATECO 2022`, `2021`, and `2007`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaxError::InvalidAtecoCode`] if `ateco_code` is unknown or ambiguous.
+    pub fn flat_rate_from_ateco(ateco_code: &str) -> Result<Self> {
+        Self::flat_rate_from_ateco_in_year(crate::constants::LATEST_FINALIZED_YEAR, ateco_code)
+    }
+
+    /// Creates a flat-rate (*Regime Forfettario*) profile by resolving `ateco_code` for calendar
+    /// tax `year` (`2016..=2027`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaxError::UnsupportedYear`] if `year` is out of range, or
+    /// [`TaxError::InvalidAtecoCode`] if `ateco_code` is unknown or ambiguous.
+    pub fn flat_rate_from_ateco_in_year(year: i32, ateco_code: &str) -> Result<Self> {
+        let resolved = crate::ateco::resolve_ateco_for_year(year, ateco_code)?;
+        Ok(Self::flat_rate(resolved.sector))
     }
 
     /// Creates an ordinary progressive-*IRPEF* (*Regime Ordinario*) profile.

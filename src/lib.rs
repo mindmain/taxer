@@ -104,6 +104,7 @@
 //! # Ok::<(), taxer::TaxError>(())
 //! ```
 
+pub mod ateco;
 pub mod constants;
 pub mod corporate;
 pub mod engine;
@@ -113,6 +114,12 @@ pub mod multi_year;
 pub mod profile;
 pub mod social_security;
 pub mod vat;
+
+pub use ateco::{
+    lookup_ateco, lookup_ateco_for_year, normalize_ateco_code, resolve_ateco_for_year,
+    search_ateco, AtecoEntry, AtecoLevel, AtecoSectorGroup, AtecoVersion, AtecoYearResolution,
+    STATUTORY_ATECO_SECTORS,
+};
 
 pub use constants::{
     AdvanceConstants, CorporateConstants, CostDeductibilityConstants, DirectorConstants,
@@ -3398,6 +3405,128 @@ mod statutory_audit_regression_tests {
             },
         );
         assert!(matches!(mismatch, Err(TaxError::UnauthorizedProfile { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn complete_istat_ateco_catalog_2007_2021_2022_2025_and_dlgs_81_2025_raccordo() -> Result<()> {
+        // 1. Verify exact official ISTAT counts and 100% operational subcategory coverage across all 4 editions
+        let expected_counts = [
+            (AtecoVersion::Ateco2007, 3_138, 1_224),
+            (AtecoVersion::Ateco2021, 3_140, 1_226),
+            (AtecoVersion::Ateco2022, 3_157, 1_241),
+            (AtecoVersion::Ateco2025, 3_257, 1_290),
+        ];
+        for (ver, total_expected, sub_expected) in expected_counts {
+            assert_eq!(ver.entries().len(), total_expected);
+            let subs: Vec<&AtecoEntry> = ver.subcategories().collect();
+            assert_eq!(subs.len(), sub_expected);
+            for entry in &subs {
+                assert!(!entry.title.is_empty());
+                assert!(
+                    entry.sector.is_some(),
+                    "missing sector on {:?} {}",
+                    ver,
+                    entry.code
+                );
+                assert!(entry.profitability_coefficient().is_some());
+                if ver == AtecoVersion::Ateco2025 {
+                    assert!(entry.title_en.is_some());
+                    assert!(entry.primary_legacy_2022_code.is_some());
+                }
+            }
+        }
+
+        // 2. Statutory 9-row table consistency across 2016..=2026
+        assert_eq!(STATUTORY_ATECO_SECTORS.len(), 9);
+        for grp in &STATUTORY_ATECO_SECTORS {
+            assert_eq!(
+                grp.sector.profitability_coefficient(),
+                grp.profitability_coefficient
+            );
+            assert_eq!(grp.sector.title_it(), grp.title_it);
+            assert_eq!(grp.sector.revenue_cap_for_year(2017)?, grp.revenue_cap_2016_2018);
+            assert_eq!(grp.sector.revenue_cap_for_year(2020)?, grp.revenue_cap_2019_2022);
+            assert_eq!(grp.sector.revenue_cap_for_year(2025)?, grp.revenue_cap_2023_onwards);
+        }
+
+        // 3. Dotted vs undotted AdE/Quadro LM lookup & ICT/Software 67% vs Professional 78%
+        let sw_2022 = resolve_ateco_for_year(2022, "620100")?;
+        assert_eq!(sw_2022.entry.version, AtecoVersion::Ateco2022);
+        assert_eq!(sw_2022.entry.code, "62.01.00");
+        assert_eq!(sw_2022.entry.compact_code(), "620100");
+        assert_eq!(sw_2022.sector, ActivitySector::OtherActivities);
+        assert_eq!(sw_2022.profitability_coefficient, Rate::from_percent(67));
+        assert_eq!(sw_2022.revenue_cap, Money::from_euros(65_000));
+
+        let sw_2025 = resolve_ateco_for_year(2025, "62.10.00")?;
+        assert_eq!(sw_2025.entry.version, AtecoVersion::Ateco2025);
+        assert_eq!(sw_2025.sector, ActivitySector::OtherActivities);
+        assert_eq!(sw_2025.profitability_coefficient, Rate::from_percent(67));
+        assert_eq!(sw_2025.revenue_cap, Money::from_euros(85_000));
+
+        // Legacy 2007/2022 code "62.01.00" still resolves in 2025/2026 via cross-version fallback!
+        let sw_legacy_in_2026 = TaxProfile::flat_rate_from_ateco_in_year(2026, "62.01.00")?
+            .startup(true)
+            .calculate_revenue(2026, Money::from_euros(10_000))?;
+        assert_eq!(sw_legacy_in_2026.taxable_income, Money::from_euros(6_700));
+
+        // 4. Art. 1 D.Lgs. 81/2025 moved-division cases in ATECO 2025:
+        //    - 95.31.10 (auto repair, ex 45.20.10) -> 40% WholesaleAndRetail (NOT 67%!)
+        //    - 47.82.00 in ATECO 2025 (retail of auto parts, ex 45.32.00) -> 40% WholesaleAndRetail,
+        //      whereas 47.82.01 in ATECO 2022 (street vending of textiles) -> 54% StreetVendingOther!
+        //    - 93.13.01 in ATECO 2025 (ex 85.51.00) -> 78% Professional!
+        let auto_repair_25 = resolve_ateco_for_year(2026, "95.31.10")?;
+        assert_eq!(auto_repair_25.sector, ActivitySector::WholesaleAndRetail);
+        assert_eq!(auto_repair_25.profitability_coefficient, Rate::from_percent(40));
+        assert_eq!(auto_repair_25.entry.primary_legacy_2022_code, Some("45.20.10"));
+
+        let auto_parts_25 = resolve_ateco_for_year(2025, "47.82.00")?;
+        assert_eq!(auto_parts_25.sector, ActivitySector::WholesaleAndRetail);
+        assert_eq!(auto_parts_25.profitability_coefficient, Rate::from_percent(40));
+
+        let street_22 = resolve_ateco_for_year(2022, "47.82.01")?;
+        assert_eq!(street_22.sector, ActivitySector::StreetVendingOther);
+        assert_eq!(street_22.profitability_coefficient, Rate::from_percent(54));
+
+        let fitness_edu_25 = resolve_ateco_for_year(2025, "93.13.01")?;
+        assert_eq!(fitness_edu_25.sector, ActivitySector::Professional);
+        assert_eq!(fitness_edu_25.profitability_coefficient, Rate::from_percent(78));
+
+        // 5. Historical sector cap check (41.20.00 Construction: €25k in 2016 -> €65k in 2019 -> €85k in 2023)
+        assert_eq!(
+            resolve_ateco_for_year(2016, "41.20.00")?.revenue_cap,
+            Money::from_euros(25_000)
+        );
+        assert_eq!(
+            resolve_ateco_for_year(2019, "41.20.00")?.revenue_cap,
+            Money::from_euros(65_000)
+        );
+        assert_eq!(
+            resolve_ateco_for_year(2023, "41.20.00")?.revenue_cap,
+            Money::from_euros(85_000)
+        );
+
+        // 6. Ambiguous mixed division ("46") is rejected; "46.1" is uniform 62% in 2022,
+        //    mixed in 2025 (because 46.18.41..45 moved from 45 at 40%), while "46.11" is uniform 62% in 2025!
+        assert!(matches!(
+            TaxProfile::flat_rate_from_ateco("46"),
+            Err(TaxError::InvalidAtecoCode { .. })
+        ));
+        assert_eq!(
+            resolve_ateco_for_year(2022, "46.1")?.profitability_coefficient,
+            Rate::from_percent(62)
+        );
+        assert!(matches!(
+            resolve_ateco_for_year(2025, "46.1"),
+            Err(TaxError::InvalidAtecoCode { .. })
+        ));
+        assert_eq!(
+            resolve_ateco_for_year(2025, "46.11")?.profitability_coefficient,
+            Rate::from_percent(62)
+        );
+        let hits = search_ateco(AtecoVersion::Ateco2025, "programmazione informatica", true);
+        assert!(hits.iter().any(|e| e.code == "62.10.00"));
         Ok(())
     }
 }
