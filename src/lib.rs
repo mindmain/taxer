@@ -6,8 +6,11 @@
 //! VAT (*IVA*), and Modello F24 taxation across `2016..=2026`.
 
 pub mod constants;
+pub mod engine;
 pub mod error;
 pub mod money;
+pub mod profile;
+pub mod social_security;
 
 pub use constants::{
     AdvanceConstants, CorporateConstants, CostDeductibilityConstants, DirectorConstants,
@@ -18,5 +21,45 @@ pub use constants::{
     CORPORATE_CONSTANTS_2025, CORPORATE_CONSTANTS_2026, ENPAM_2026, MAX_SUPPORTED_YEAR,
     MIN_SUPPORTED_YEAR,
 };
+pub use engine::{
+    compute_irpef, BracketBreakdown, FlatRateBreakdown, InvestmentBreakdown, InvestmentItem,
+    IrpefBreakdown, LossCarryover, PaymentSchedule, TaxCredit, TaxLedger, TaxReport, YearInput,
+};
 pub use error::{Result, TaxError};
 pub use money::{Money, Rate};
+pub use profile::{
+    ActivitySector, FlatRateSettings, InpsDiscount, ProfileId, SocialSecurityFund,
+    SocialSecuritySettings, TaxProfile, TaxRegime,
+};
+pub use social_security::{
+    compute_social_security, ComplementaryCalculator, InpsIvsCalculator, InpsSeparateCalculator,
+    ProfessionalFundCalculator, SingleRateCalculator, SocialSecurityBreakdown,
+    SocialSecurityCalculator,
+};
+
+/// Common trait for any tax profile or custom calculator producing a [`TaxReport`].
+pub trait TaxCalculator {
+    /// Computes a [`TaxReport`] for `year` from gross `revenue` alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaxError`] if `year` is unsupported.
+    fn calculate_revenue(&self, year: i32, revenue: Money) -> Result<TaxReport>;
+
+    /// Computes a [`TaxReport`] for `year` from a full [`YearInput`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaxError`] if `year` is unsupported or profile ownership fails.
+    fn calculate(&self, year: i32, input: &YearInput) -> Result<TaxReport>;
+}
+
+impl TaxCalculator for TaxProfile {
+    fn calculate_revenue(&self, year: i32, revenue: Money) -> Result<TaxReport> {
+        Self::calculate_revenue(self, year, revenue)
+    }
+
+    fn calculate(&self, year: i32, input: &YearInput) -> Result<TaxReport> {
+        Self::calculate(self, year, input)
+    }
+}
