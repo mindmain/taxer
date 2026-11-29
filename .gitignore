@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target
+
+# Local / personal files (never commit personal data)
+*.local.*
+/personal/
+/private/
+/data/
+/dist/
+.env
+.env.*
+.DS_Store

@@ -1,0 +1,17 @@
+[package]
+name = "taxer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Minimal, exact-arithmetic Rust library for Italian tax and social-security calculations driven by TaxProfile"
+repository = "https://github.com/mindmain/taxer"
+license = "MIT"
+
+[lib]
+name = "taxer"
+path = "src/lib.rs"
+
+[dependencies]
+rust_decimal = "1.36"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
