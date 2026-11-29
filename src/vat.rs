@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::constants::{VatConstants, YearConstants};
+use crate::constants::{VatConstants, YearConstants, CONSTANTS_2027};
 use crate::corporate::{BusinessCostItem, CorporateReport, VehicleCategory};
 use crate::engine::{TaxCredit, TaxReport};
 use crate::error::Result;
@@ -146,7 +146,8 @@ pub struct ActiveInvoice {
 }
 
 impl ActiveInvoice {
-    /// Standard sales invoice in `month` (`1..=12`) with `net_amount` and `vat_rate`.
+    /// Standard sales invoice (`TD01`/`TD06`) in `month` (`1..=12`) with `net_amount` and `vat_rate`.
+    /// Passing a negative `net_amount` is also supported and treated as an active credit note (`TD04`/`TD08`).
     #[must_use]
     pub const fn new(month: u8, net_amount: Money, vat_rate: VatRate) -> Self {
         Self {
@@ -159,10 +160,32 @@ impl ActiveInvoice {
         }
     }
 
+    /// Active credit note (*Nota di credito emessa*, FatturaPA **`TD04` / `TD08`**, *Art. 26, c. 2 D.P.R. 633/1972*):
+    /// reduces taxable revenue, periodic active VAT, and any client withholding in `month` (`1..=12`).
+    /// Accepts either a positive or already-negative `net_reduction` and normalizes it to `<= 0.00 €`.
+    #[must_use]
+    pub fn credit_note(month: u8, net_reduction: Money, vat_rate: VatRate) -> Self {
+        Self::new(month, -net_reduction.abs(), vat_rate)
+    }
+
     /// Adds a client withholding tax rate (e.g. `20%` professional *ritenuta d'acconto*).
     #[must_use]
     pub const fn with_withholding(mut self, rate: Rate) -> Self {
         self.withholding_rate = rate;
+        self
+    }
+
+    /// Sets the client-billed professional *Cassa* integrative *rivalsa* amount (negated automatically if negative).
+    #[must_use]
+    pub const fn with_cassa_integrative(mut self, amount: Money) -> Self {
+        self.cassa_integrative_amount = amount;
+        self
+    }
+
+    /// Marks the invoice as subject to PA *Split Payment* (*Art. 17-ter D.P.R. 633/1972*).
+    #[must_use]
+    pub const fn with_split_payment(mut self, split: bool) -> Self {
+        self.split_payment = split;
         self
     }
 }
@@ -187,6 +210,7 @@ pub struct PassiveInvoice {
 
 impl PassiveInvoice {
     /// Standard traceable electronic purchase invoice (`has_formal_invoice: true`, `traceable: true`).
+    /// Passing a negative `net_amount` is also supported and treated as a supplier credit note (`TD04`/`TD08`).
     #[must_use]
     pub const fn new(
         month: u8,
@@ -202,6 +226,18 @@ impl PassiveInvoice {
             has_formal_invoice: true,
             traceable: true,
         }
+    }
+
+    /// Passive credit note received from a supplier (*Nota di credito ricevuta*, FatturaPA **`TD04` / `TD08`**,
+    /// *Art. 26, c. 2 D.P.R. 633/1972*): reduces detractable passive VAT and deductible cost in `month`.
+    #[must_use]
+    pub fn credit_note(
+        month: u8,
+        net_reduction: Money,
+        vat_rate: VatRate,
+        category: ExpenseCategory,
+    ) -> Self {
+        Self::new(month, -net_reduction.abs(), vat_rate, category)
     }
 
     /// Marks whether the document is a formal VAT invoice (`false` = receipt/scontrino).
@@ -235,23 +271,28 @@ pub struct EvaluatedPassiveInvoice {
 }
 
 /// Evaluates a single [`PassiveInvoice`] under `constants` (`vat_exempt_regime = true` for *Forfettario*).
+///
+/// Preserves negative signs on supplier credit notes (`TD04`/`TD08`, *Art. 26, c. 2 D.P.R. 633/1972*)
+/// so detractable VAT and deductible costs are reversed symmetrically.
 #[must_use]
 pub fn evaluate_passive_invoice(
     invoice: &PassiveInvoice,
     constants: &YearConstants,
     vat_exempt_regime: bool,
 ) -> EvaluatedPassiveInvoice {
-    let net = invoice.net_amount.max_amount(Money::ZERO);
+    let is_credit_note = invoice.net_amount.is_negative();
+    let net = invoice.net_amount.abs();
     let vat_r = invoice.vat_rate.resolve(&constants.vat);
     let gross_vat = net.mul_rate(vat_r).round_cents();
+    let sign = |m: Money| if is_credit_note { -m } else { m };
 
     if vat_exempt_regime || !invoice.has_formal_invoice || gross_vat.is_zero() {
         return EvaluatedPassiveInvoice {
-            net_amount: net,
-            gross_vat,
+            net_amount: sign(net),
+            gross_vat: sign(gross_vat),
             detractable_vat: Money::ZERO,
-            non_detractable_vat: gross_vat,
-            accounting_cost: net + gross_vat,
+            non_detractable_vat: sign(gross_vat),
+            accounting_cost: sign(net + gross_vat),
         };
     }
 
@@ -311,11 +352,11 @@ pub fn evaluate_passive_invoice(
     let non_detractable_vat = gross_vat - detractable_vat;
 
     EvaluatedPassiveInvoice {
-        net_amount: net,
-        gross_vat,
-        detractable_vat,
-        non_detractable_vat,
-        accounting_cost: net + non_detractable_vat,
+        net_amount: sign(net),
+        gross_vat: sign(gross_vat),
+        detractable_vat: sign(detractable_vat),
+        non_detractable_vat: sign(non_detractable_vat),
+        accounting_cost: sign(net + non_detractable_vat),
     }
 }
 
@@ -368,6 +409,9 @@ pub struct VatPeriodLiquidation {
 pub struct VatAnnualReport {
     /// Tax year.
     pub year: i32,
+    /// `true` when computed using provisional `+1` forecast constants (`year > LATEST_FINALIZED_YEAR`, e.g. `2027`).
+    #[serde(default)]
+    pub is_provisional_forecast: bool,
     /// Liquidation periodicity.
     pub periodicity: VatPeriodicity,
     /// Period-by-period liquidations (`12` monthly or `4` quarterly/annual).
@@ -384,16 +428,15 @@ pub struct VatAnnualReport {
     pub next_year_historical_advance_base: Money,
 }
 
-/// Computes invoice aggregation AND full periodic VAT liquidations for `year`.
+/// Computes invoice aggregation AND full periodic VAT liquidations for `year` (`2016..=2027`).
 ///
-/// `prior_vat_credit` is any incoming *Quadro VX* VAT credit from `year - 1`;
-/// `prior_year_advance_base` is `year - 1`'s December (monthly) or annual ex-interest (quarterly)
-/// historical VAT base used for the `88%` December 27 *Acconto IVA*.
+/// Active and passive credit notes (`TD04`/`TD08`, negative `net_amount` or [`ActiveInvoice::credit_note`] /
+/// [`PassiveInvoice::credit_note`]) reverse taxable revenue/costs, periodic VAT, and withholdings
+/// under *Art. 26, cc. 2–3, D.P.R. 633/1972*.
 ///
 /// # Errors
 ///
-/// Returns [`crate::error::TaxError::UnsupportedYear`] if `year` is outside `2016..=2026`.
-#[allow(clippy::too_many_lines)]
+/// Returns [`crate::error::TaxError::UnsupportedYear`] if `year` is outside `2016..=2027`.
 pub fn compute_invoices_and_vat(
     year: i32,
     periodicity: VatPeriodicity,
@@ -403,19 +446,46 @@ pub fn compute_invoices_and_vat(
     prior_year_advance_base: Money,
 ) -> Result<(InvoiceAggregation, VatAnnualReport)> {
     let constants = YearConstants::for_year(year)?;
+    Ok(compute_invoices_and_vat_with_constants(
+        &constants,
+        periodicity,
+        active_invoices,
+        passive_invoices,
+        prior_vat_credit,
+        prior_year_advance_base,
+    ))
+}
+
+/// Computes invoice aggregation AND full periodic VAT liquidations using explicit [`YearConstants`].
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn compute_invoices_and_vat_with_constants(
+    constants: &YearConstants,
+    periodicity: VatPeriodicity,
+    active_invoices: &[ActiveInvoice],
+    passive_invoices: &[PassiveInvoice],
+    prior_vat_credit: Money,
+    prior_year_advance_base: Money,
+) -> (InvoiceAggregation, VatAnnualReport) {
     let vat_exempt = periodicity == VatPeriodicity::Exempt;
 
     let mut monthly_active_vat = [Money::ZERO; 12];
     let mut monthly_detractable_vat = [Money::ZERO; 12];
     let mut agg = InvoiceAggregation::default();
+    let mut telephony_net_cost = Money::ZERO;
+    // Keyed by `(incurred_abroad, traceable)`:
+    let mut hospitality_pools: BTreeMap<(bool, bool), Money> = BTreeMap::new();
+    // Keyed by `(is_hospitality, traceable)`:
+    let mut representation_pools: BTreeMap<(bool, bool), Money> = BTreeMap::new();
     let mut healthcare_gross_total = Money::ZERO;
     let mut healthcare_all_traceable = true;
     let mut healthcare_all_exempt = true;
 
     for inv in active_invoices {
         let idx = usize::from(inv.month.clamp(1, 12) - 1);
-        let net = inv.net_amount.max_amount(Money::ZERO);
-        let cassa_int = inv.cassa_integrative_amount.max_amount(Money::ZERO);
+        // Art. 26, c. 2 D.P.R. 633/1972 & FatturaPA TD04/TD08: preserve negative amounts on credit notes!
+        let net = inv.net_amount;
+        let cassa_int = inv.cassa_integrative_amount;
         agg.net_revenue = agg.net_revenue + net;
         agg.total_withholding_taxes =
             agg.total_withholding_taxes + net.mul_rate(inv.withholding_rate).round_cents();
@@ -429,10 +499,11 @@ pub fn compute_invoices_and_vat(
             agg.total_active_vat = agg.total_active_vat + vat;
         }
     }
+    agg.total_withholding_taxes = agg.total_withholding_taxes.max_amount(Money::ZERO);
 
     for inv in passive_invoices {
         let idx = usize::from(inv.month.clamp(1, 12) - 1);
-        let eval = evaluate_passive_invoice(inv, &constants, vat_exempt);
+        let eval = evaluate_passive_invoice(inv, constants, vat_exempt);
         monthly_detractable_vat[idx] = monthly_detractable_vat[idx] + eval.detractable_vat;
         agg.total_detractable_vat = agg.total_detractable_vat + eval.detractable_vat;
 
@@ -445,69 +516,70 @@ pub fn compute_invoices_and_vat(
                 category,
                 depreciation_rate,
             } => {
-                agg.partially_deductible_costs
-                    .push(BusinessCostItem::OwnedVehicle {
-                        category,
-                        purchase_cost: eval.accounting_cost,
-                        depreciation_rate,
-                        running_costs: Money::ZERO,
-                        fuel_traceable: inv.traceable,
-                    });
+                if eval.accounting_cost.is_positive() {
+                    agg.partially_deductible_costs
+                        .push(BusinessCostItem::OwnedVehicle {
+                            category,
+                            purchase_cost: eval.accounting_cost,
+                            depreciation_rate,
+                            running_costs: Money::ZERO,
+                            fuel_traceable: inv.traceable,
+                        });
+                }
             }
             ExpenseCategory::VehicleRunningOrFuel { category } => {
-                agg.partially_deductible_costs
-                    .push(BusinessCostItem::OwnedVehicle {
-                        category,
-                        purchase_cost: Money::ZERO,
-                        depreciation_rate: Rate::ZERO,
-                        running_costs: eval.accounting_cost,
-                        fuel_traceable: inv.traceable,
-                    });
+                if eval.accounting_cost.is_positive() {
+                    agg.partially_deductible_costs
+                        .push(BusinessCostItem::OwnedVehicle {
+                            category,
+                            purchase_cost: Money::ZERO,
+                            depreciation_rate: Rate::ZERO,
+                            running_costs: eval.accounting_cost,
+                            fuel_traceable: inv.traceable,
+                        });
+                }
             }
             ExpenseCategory::VehicleRental {
                 category,
                 contract_days,
             } => {
-                agg.partially_deductible_costs
-                    .push(BusinessCostItem::RentedVehicle {
-                        category,
-                        pure_hire_cost: eval.accounting_cost,
-                        service_cost: Money::ZERO,
-                        contract_days,
-                        traceable: inv.traceable,
-                    });
+                if eval.accounting_cost.is_positive() {
+                    agg.partially_deductible_costs
+                        .push(BusinessCostItem::RentedVehicle {
+                            category,
+                            pure_hire_cost: eval.accounting_cost,
+                            service_cost: Money::ZERO,
+                            contract_days,
+                            traceable: inv.traceable,
+                        });
+                }
             }
             ExpenseCategory::Telephony { .. } => {
-                agg.partially_deductible_costs
-                    .push(BusinessCostItem::Telephony {
-                        amount: eval.accounting_cost,
-                    });
+                telephony_net_cost = telephony_net_cost + eval.accounting_cost;
             }
             ExpenseCategory::Hospitality { incurred_abroad } => {
-                agg.partially_deductible_costs
-                    .push(BusinessCostItem::Hospitality {
-                        amount: eval.accounting_cost,
-                        incurred_abroad,
-                        traceable: inv.traceable,
-                    });
+                let entry = hospitality_pools
+                    .entry((incurred_abroad, inv.traceable))
+                    .or_insert(Money::ZERO);
+                *entry = *entry + eval.accounting_cost;
             }
             ExpenseCategory::Representation { is_hospitality } => {
-                agg.partially_deductible_costs
-                    .push(BusinessCostItem::RepresentationExpense {
-                        amount: eval.accounting_cost,
-                        is_hospitality,
-                        traceable: inv.traceable,
-                    });
+                let entry = representation_pools
+                    .entry((is_hospitality, inv.traceable))
+                    .or_insert(Money::ZERO);
+                *entry = *entry + eval.accounting_cost;
             }
             ExpenseCategory::ClientGift { quantity } => {
-                let qty = quantity.max(1);
-                let unit_val = eval.accounting_cost.div_u32_cents(qty);
-                agg.partially_deductible_costs
-                    .push(BusinessCostItem::ClientGift {
-                        total_amount: eval.accounting_cost,
-                        unit_value: unit_val,
-                        traceable: inv.traceable,
-                    });
+                if eval.accounting_cost.is_positive() {
+                    let qty = quantity.max(1);
+                    let unit_val = eval.accounting_cost.div_u32_cents(qty);
+                    agg.partially_deductible_costs
+                        .push(BusinessCostItem::ClientGift {
+                            total_amount: eval.accounting_cost,
+                            unit_value: unit_val,
+                            traceable: inv.traceable,
+                        });
+                }
             }
             ExpenseCategory::PersonalTaxCredit19Percent {
                 is_healthcare,
@@ -515,9 +587,11 @@ pub fn compute_invoices_and_vat(
             } => {
                 if is_healthcare {
                     healthcare_gross_total = healthcare_gross_total + eval.accounting_cost;
-                    healthcare_all_traceable &= inv.traceable;
-                    healthcare_all_exempt &= exempt_from_traceability;
-                } else {
+                    if eval.accounting_cost.is_positive() {
+                        healthcare_all_traceable &= inv.traceable;
+                        healthcare_all_exempt &= exempt_from_traceability;
+                    }
+                } else if eval.accounting_cost.is_positive() {
                     agg.personal_tax_credits.push(
                         TaxCredit::percentage(eval.accounting_cost, Rate::from_percent(19))
                             .with_traceable(inv.traceable)
@@ -526,6 +600,33 @@ pub fn compute_invoices_and_vat(
                 }
             }
             ExpenseCategory::NonDeductible => {}
+        }
+    }
+
+    if telephony_net_cost.is_positive() {
+        agg.partially_deductible_costs
+            .push(BusinessCostItem::Telephony {
+                amount: telephony_net_cost,
+            });
+    }
+    for ((incurred_abroad, traceable), amount) in hospitality_pools {
+        if amount.is_positive() {
+            agg.partially_deductible_costs
+                .push(BusinessCostItem::Hospitality {
+                    amount,
+                    incurred_abroad,
+                    traceable,
+                });
+        }
+    }
+    for ((is_hospitality, traceable), amount) in representation_pools {
+        if amount.is_positive() {
+            agg.partially_deductible_costs
+                .push(BusinessCostItem::RepresentationExpense {
+                    amount,
+                    is_hospitality,
+                    traceable,
+                });
         }
     }
 
@@ -538,7 +639,8 @@ pub fn compute_invoices_and_vat(
     }
 
     let vat_report = compute_vat_liquidations(
-        year,
+        constants.year,
+        constants.is_provisional_forecast,
         periodicity,
         &monthly_active_vat,
         &monthly_detractable_vat,
@@ -547,12 +649,13 @@ pub fn compute_invoices_and_vat(
         &constants.vat,
     );
 
-    Ok((agg, vat_report))
+    (agg, vat_report)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn compute_vat_liquidations(
     year: i32,
+    is_provisional_forecast: bool,
     periodicity: VatPeriodicity,
     monthly_active: &[Money; 12],
     monthly_detractable: &[Money; 12],
@@ -563,6 +666,7 @@ fn compute_vat_liquidations(
     if periodicity == VatPeriodicity::Exempt {
         return VatAnnualReport {
             year,
+            is_provisional_forecast,
             periodicity,
             periods: Vec::new(),
             december_advance_due: Money::ZERO,
@@ -650,6 +754,7 @@ fn compute_vat_liquidations(
 
             VatAnnualReport {
                 year,
+                is_provisional_forecast,
                 periodicity,
                 periods,
                 december_advance_due,
@@ -743,6 +848,7 @@ fn compute_vat_liquidations(
 
             VatAnnualReport {
                 year,
+                is_provisional_forecast,
                 periodicity,
                 periods,
                 december_advance_due,
@@ -752,13 +858,14 @@ fn compute_vat_liquidations(
                 next_year_historical_advance_base: next_year_hist_base,
             }
         }
-        VatPeriodicity::Exempt => unreachable_exempt_vat(year),
+        VatPeriodicity::Exempt => unreachable_exempt_vat(year, is_provisional_forecast),
     }
 }
 
-fn unreachable_exempt_vat(year: i32) -> VatAnnualReport {
+fn unreachable_exempt_vat(year: i32, is_provisional_forecast: bool) -> VatAnnualReport {
     VatAnnualReport {
         year,
+        is_provisional_forecast,
         periodicity: VatPeriodicity::Exempt,
         periods: Vec::new(),
         december_advance_due: Money::ZERO,
@@ -867,13 +974,40 @@ fn finalize_f24(
 /// Builds the complete chronological **Modello F24** schedule for a personal/freelance [`TaxReport`]
 /// (including periodic/annual VAT when `vat` is `Some`, fixed quarterly *INPS* `AF`/`CF`, and
 /// *Quadro RR* variable *INPS* balance + `50%+50%` IVS / `40%+40%` *Gestione Separata* advances!).
+///
+/// Automatically uses [`YearConstants::for_year_or_latest`] when `report.year >= MAX_SUPPORTED_YEAR`
+/// (e.g. `2027` -> `2028` advances, or custom `calculate_with_constants` runs) so F24 advance rows
+/// are never dropped.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_personal_f24_schedule(
     profile: &TaxProfile,
     report: &TaxReport,
     vat: Option<&VatAnnualReport>,
     inps_variable_advances_paid: Money,
+) -> F24Schedule {
+    let curr_c = YearConstants::for_year_or_latest(report.year).unwrap_or(CONSTANTS_2027);
+    let next_c = YearConstants::for_year_or_latest(report.year + 1).unwrap_or(curr_c);
+    build_personal_f24_schedule_with_constants(
+        profile,
+        report,
+        vat,
+        inps_variable_advances_paid,
+        &curr_c,
+        &next_c,
+    )
+}
+
+/// Builds the complete chronological **Modello F24** schedule for a personal/freelance [`TaxReport`]
+/// using explicit `current_constants` (`report.year`) and `next_year_constants` (`report.year + 1`).
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_personal_f24_schedule_with_constants(
+    profile: &TaxProfile,
+    report: &TaxReport,
+    vat: Option<&VatAnnualReport>,
+    inps_variable_advances_paid: Money,
+    current_constants: &YearConstants,
+    next_year_constants: &YearConstants,
 ) -> F24Schedule {
     let mut map: BTreeMap<(i32, u8, u8), Vec<F24LineItem>> = BTreeMap::new();
     let y = report.year;
@@ -1008,71 +1142,72 @@ pub fn build_personal_f24_schedule(
         rm_saldo,
     );
 
-    if let Ok(curr_c) = YearConstants::for_year(y) {
-        let (_, lm_adv1, lm_adv2) =
-            crate::engine::compute_single_tax_advance(lm_tax, true, &curr_c.advances);
-        let (_, rn_adv1, rn_adv2) =
-            crate::engine::compute_single_tax_advance(rn_tax, uses_isa_split, &curr_c.advances);
-        let (_, iv_adv1, iv_adv2) = crate::engine::compute_single_tax_advance(
-            report.investments.ivafe_tax,
-            false,
-            &curr_c.advances,
-        );
-        push_f24(
-            &mut map,
-            june_date,
-            F24Section::Erario,
-            "1790",
-            next_y,
-            "Regime Forfettario substitute tax 1st advance",
-            lm_adv1,
-        );
-        push_f24(
-            &mut map,
-            nov_date,
-            F24Section::Erario,
-            "1791",
-            next_y,
-            "Regime Forfettario substitute tax 2nd/single advance",
-            lm_adv2,
-        );
-        push_f24(
-            &mut map,
-            june_date,
-            F24Section::Erario,
-            "4033",
-            next_y,
-            "IRPEF income tax 1st advance",
-            rn_adv1,
-        );
-        push_f24(
-            &mut map,
-            nov_date,
-            F24Section::Erario,
-            "4034",
-            next_y,
-            "IRPEF income tax 2nd/single advance",
-            rn_adv2,
-        );
-        push_f24(
-            &mut map,
-            june_date,
-            F24Section::Erario,
-            "4047",
-            next_y,
-            "IVAFE 1st advance",
-            iv_adv1,
-        );
-        push_f24(
-            &mut map,
-            nov_date,
-            F24Section::Erario,
-            "4048",
-            next_y,
-            "IVAFE 2nd/single advance",
-            iv_adv2,
-        );
-    }
+    let (_, lm_adv1, lm_adv2) =
+        crate::engine::compute_single_tax_advance(lm_tax, true, &current_constants.advances);
+    let (_, rn_adv1, rn_adv2) = crate::engine::compute_single_tax_advance(
+        rn_tax,
+        uses_isa_split,
+        &current_constants.advances,
+    );
+    let (_, iv_adv1, iv_adv2) = crate::engine::compute_single_tax_advance(
+        report.investments.ivafe_tax,
+        false,
+        &current_constants.advances,
+    );
+    push_f24(
+        &mut map,
+        june_date,
+        F24Section::Erario,
+        "1790",
+        next_y,
+        "Regime Forfettario substitute tax 1st advance",
+        lm_adv1,
+    );
+    push_f24(
+        &mut map,
+        nov_date,
+        F24Section::Erario,
+        "1791",
+        next_y,
+        "Regime Forfettario substitute tax 2nd/single advance",
+        lm_adv2,
+    );
+    push_f24(
+        &mut map,
+        june_date,
+        F24Section::Erario,
+        "4033",
+        next_y,
+        "IRPEF income tax 1st advance",
+        rn_adv1,
+    );
+    push_f24(
+        &mut map,
+        nov_date,
+        F24Section::Erario,
+        "4034",
+        next_y,
+        "IRPEF income tax 2nd/single advance",
+        rn_adv2,
+    );
+    push_f24(
+        &mut map,
+        june_date,
+        F24Section::Erario,
+        "4047",
+        next_y,
+        "IVAFE 1st advance",
+        iv_adv1,
+    );
+    push_f24(
+        &mut map,
+        nov_date,
+        F24Section::Erario,
+        "4048",
+        next_y,
+        "IVAFE 2nd/single advance",
+        iv_adv2,
+    );
 
     // 3. INPS Fixed Quarterly Installments (AF/CF) & Quadro RR Variable Saldo + Advances!
     let mut inps_var_adv_total = Money::ZERO;
@@ -1114,42 +1249,39 @@ pub fn build_personal_f24_schedule(
                     var_saldo,
                 );
 
-                // Quadro RR Sez. I: 100% variable advance (50% June + 50% Nov) recalculated with next_y thresholds
-                // (falls back to current year constants when y == MAX_SUPPORTED_YEAR).
-                let next_c = YearConstants::for_year(next_y)
-                    .or_else(|_| YearConstants::for_year(y));
-                if let Ok(nc) = next_c {
-                    let allow_fr_disc = matches!(profile.regime, TaxRegime::FlatRate(_)) && is_active_fr;
-                    let next_ss = compute_social_security(
-                        &nc.social_security,
-                        ss_cfg,
-                        ss_rep.pensionable_income,
-                        report.gross_revenue,
-                        allow_fr_disc,
+                // Quadro RR Sez. I: 100% variable advance (50% June + 50% Nov) recalculated with next_y thresholds.
+                let allow_fr_disc = matches!(profile.regime, TaxRegime::FlatRate(_)) && is_active_fr;
+                let next_ss = compute_social_security(
+                    &next_year_constants.social_security,
+                    ss_cfg,
+                    ss_rep.pensionable_income,
+                    report.gross_revenue,
+                    allow_fr_disc,
+                );
+                inps_var_adv_total = next_ss.variable_contribution;
+                if inps_var_adv_total.is_positive() {
+                    let first = inps_var_adv_total
+                        .mul_rate(Rate::from_percent(50))
+                        .round_cents();
+                    let second = inps_var_adv_total - first;
+                    push_f24(
+                        &mut map,
+                        june_date,
+                        F24Section::Inps,
+                        var_code,
+                        next_y,
+                        "INPS variable excess 1st advance (50%)",
+                        first,
                     );
-                    inps_var_adv_total = next_ss.variable_contribution;
-                    if inps_var_adv_total.is_positive() {
-                        let first = inps_var_adv_total.mul_rate(Rate::from_percent(50)).round_cents();
-                        let second = inps_var_adv_total - first;
-                        push_f24(
-                            &mut map,
-                            june_date,
-                            F24Section::Inps,
-                            var_code,
-                            next_y,
-                            "INPS variable excess 1st advance (50%)",
-                            first,
-                        );
-                        push_f24(
-                            &mut map,
-                            nov_date,
-                            F24Section::Inps,
-                            var_code,
-                            next_y,
-                            "INPS variable excess 2nd advance (50%)",
-                            second,
-                        );
-                    }
+                    push_f24(
+                        &mut map,
+                        nov_date,
+                        F24Section::Inps,
+                        var_code,
+                        next_y,
+                        "INPS variable excess 2nd advance (50%)",
+                        second,
+                    );
                 }
             }
             SocialSecurityFund::InpsSeparate => {
@@ -1172,45 +1304,43 @@ pub fn build_personal_f24_schedule(
                 );
 
                 // Art. 1 c. 212 L. 662/1996 (Quadro RR Sez. II): 80% advance = 40% June + 40% November!
-                let next_c = YearConstants::for_year(next_y)
-                    .or_else(|_| YearConstants::for_year(y));
-                if let Ok(nc) = next_c {
-                    let next_ss = compute_social_security(
-                        &nc.social_security,
-                        &SocialSecuritySettings {
-                            inps_discount: InpsDiscount::None,
-                            ..*ss_cfg
-                        },
-                        ss_rep.pensionable_income,
-                        report.gross_revenue,
-                        false,
-                    );
-                    inps_var_adv_total = next_ss
-                        .total_due
-                        .mul_rate(Rate::from_percent(80))
+                let next_ss = compute_social_security(
+                    &next_year_constants.social_security,
+                    &SocialSecuritySettings {
+                        inps_discount: InpsDiscount::None,
+                        ..*ss_cfg
+                    },
+                    ss_rep.pensionable_income,
+                    report.gross_revenue,
+                    false,
+                );
+                inps_var_adv_total = next_ss
+                    .total_due
+                    .mul_rate(Rate::from_percent(80))
+                    .round_cents();
+                if inps_var_adv_total.is_positive() {
+                    let first = inps_var_adv_total
+                        .mul_rate(Rate::from_percent(50))
                         .round_cents();
-                    if inps_var_adv_total.is_positive() {
-                        let first = inps_var_adv_total.mul_rate(Rate::from_percent(50)).round_cents();
-                        let second = inps_var_adv_total - first;
-                        push_f24(
-                            &mut map,
-                            june_date,
-                            F24Section::Inps,
-                            code,
-                            next_y,
-                            "INPS Gestione Separata 1st advance (40%)",
-                            first,
-                        );
-                        push_f24(
-                            &mut map,
-                            nov_date,
-                            F24Section::Inps,
-                            code,
-                            next_y,
-                            "INPS Gestione Separata 2nd advance (40%)",
-                            second,
-                        );
-                    }
+                    let second = inps_var_adv_total - first;
+                    push_f24(
+                        &mut map,
+                        june_date,
+                        F24Section::Inps,
+                        code,
+                        next_y,
+                        "INPS Gestione Separata 1st advance (40%)",
+                        first,
+                    );
+                    push_f24(
+                        &mut map,
+                        nov_date,
+                        F24Section::Inps,
+                        code,
+                        next_y,
+                        "INPS Gestione Separata 2nd advance (40%)",
+                        second,
+                    );
                 }
             }
             _ => {}
